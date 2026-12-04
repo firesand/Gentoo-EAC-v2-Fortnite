@@ -158,6 +158,8 @@ sudo ./eac-boot/install-eac-boot
 
 Skrip menyalin modul kernel EAC ke `/usr/lib/modules/`, membuat initramfs dengan dracut, menyalin pengelola *boot*, kernel, dan initramfs ke `EFI/cachyos-eac/` pada partisi EFI, serta membuat entri *firmware* bernama **Gentoo EAC** yang tidak dimasukkan ke dalam urutan *boot*. Opsi kernel pada entri itu adalah opsi Anda saat ini ditambah opsi yang diperiksa EAC. Skrip tidak mengubah pemuat *boot*, kernel, ataupun kunci apa pun milik Anda.
 
+Skrip juga menyimpan salinan kernel bertanda tangan di `/boot` dengan nama yang diabaikan GRUB, dan menulis berkas pengaturan kecil untuk `eclean-kernel` jika perkakas itu terpasang dan belum memiliki berkas pengaturan. Keduanya bertujuan agar perkakas pembersih kernel tidak mengusik kernel EAC; lihat bagian "Menjaga agar Tetap Berfungsi".
+
 ## Langkah 5: Penyalaan Pertama, Secure Boot Masih Nonaktif
 
 Jalankan entri baru itu satu kali. Perintah berikut mengaturnya hanya untuk penyalaan berikutnya, lalu memulai ulang komputer.
@@ -248,7 +250,7 @@ Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah pe
 - **Kernel EAC baru dari CachyOS:** Anda hanya memerlukannya jika Epic atau pengandar menuntutnya. Opsi `--list` menunjukkan apakah ada kernel lain yang ditawarkan dan apakah kernel itu cocok dengan sistem ini, tanpa mengubah apa pun. Untuk memasangnya, jalankan `./eac-boot/fetch-cachyos-eac`, `./eac-boot/install-eac-boot --dry-run`, dan `sudo ./eac-boot/install-eac-boot`, lalu jalankan Gentoo EAC dan `sudo ./eac-boot/eac-check`. Pengunduhan berhenti sebelum mengubah apa pun jika versi NVIDIA berbeda.
 - **Kembali ke versi sebelumnya:** ketika versi kernel yang berbeda dibongkar, berkas sebelumnya disimpan di `eac-boot/staging.previous`. Perintah `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` memasangnya kembali.
 - **Perbaikan:** `sudo ./eac-boot/install-eac-boot` mengembalikan semua berkas *boot* Fortnite dari folder ini, jadi simpanlah folder ini. Jalankan juga perintah itu setelah Anda mengubah opsi kernel atau sistem berkas *root*, karena entri *boot* merupakan salinan yang dibuat pada saat pemasangan.
-- **Perkakas pembersih kernel:** modul kernel EAC berada di `/usr/lib/modules`, sedangkan berkas kernelnya berada di partisi EFI, sehingga perkakas seperti `eclean-kernel` mungkin menganggap modul itu sebagai sisa. Hal ini belum diuji. Jalankan perkakas semacam itu dalam mode simulasi terlebih dahulu; jika modul terhapus, lakukan perbaikan seperti di atas.
+- **Perkakas pembersih kernel:** berkas kernel EAC berada di partisi EFI, bukan di `/boot`, sehingga `eclean-kernel` akan menganggap modulnya sebagai sisa, dan folder `loader` pada partisi EFI membuat perkakas itu berhenti dengan galat. Skrip `install-eac-boot` mencegah keduanya: skrip menyimpan salinan kernel bertanda tangan sebagai `/boot/bzImage-9999-eac-<versi>`, dan menulis `/etc/xdg/eclean-kernel.rc` berisi `-L std` jika `eclean-kernel` terpasang dan belum memiliki berkas pengaturan. Dengan demikian, kernel EAC dihitung sebagai salah satu kernel yang dipertahankan `eclean-kernel -n`, jadi naikkan angka itu satu tingkat. Pada komputer yang diuji, `eclean-kernel --pretend` kemudian hanya menampilkan kernel Gentoo lama; pembersihan yang sesungguhnya belum pernah dijalankan. Skrip `eac-check` melaporkan apakah perlindungan itu sudah terpasang dan apakah modulnya masih ada.
 - **Pembaruan *firmware*:** pembaruan *firmware* (BIOS) dapat mengembalikan kunci Secure Boot dan entri *boot* ke keadaan awal. Lakukan perbaikan seperti di atas untuk mendapatkan kembali entrinya, lalu ulangi langkah 6 tanpa `sbctl create-keys`, sebab kunci Anda masih tersimpan di `/var/lib/sbctl`.
 - **Epic memperbarui layanannya atau mengubah persyaratannya:** `sudo ./eac-boot/eac-check` menampilkan keadaan komputer. Berkas `eac-openrc/README.md` memuat daftar panggilan `systemctl` yang dikenali adaptor; pembaruan layanan Epic mungkin melakukan panggilan lain, dan panggilan itu tercatat pada log sistem dengan label `eac-openrc-systemctl`.
 
@@ -295,10 +297,10 @@ Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah pe
    ```
 
    ```bash
-   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/initramfs-*-cachyos-eac.img /usr/share/cachyos-eac /var/lib/eac-gentoo
+   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`).
+5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), serta `/etc/xdg/eclean-kernel.rc` jika baris pertamanya menyatakan bahwa berkas itu ditambahkan oleh `install-eac-boot`.
 
 ## Yang Telah Diuji
 

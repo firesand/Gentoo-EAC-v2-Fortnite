@@ -156,6 +156,8 @@ sudo ./eac-boot/install-eac-boot
 
 It copies the EAC kernel's modules to `/usr/lib/modules/`, builds an initramfs with dracut, copies the boot manager, kernel and initramfs to `EFI/cachyos-eac/` on the EFI partition, and creates a firmware entry called **Gentoo EAC** that is not in the boot order. The entry's kernel options are your current ones plus the options EAC checks for. It does not touch your boot loader, your kernels or any key.
 
+It also keeps a copy of the signed kernel in `/boot` under a name GRUB ignores, and writes a small settings file for `eclean-kernel` if that tool is installed and has none. Both are there so that kernel clean-up tools leave the EAC kernel alone; see "Keeping it working".
+
 ## Step 5: first start, Secure Boot still off
 
 Start the new entry once. This sets it for the next start only and reboots.
@@ -246,7 +248,7 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
 - **A new EAC kernel from CachyOS:** you need it only when Epic or the driver calls for it. `--list` shows whether a different kernel is offered and whether it fits this system, without changing anything. To install it, run `./eac-boot/fetch-cachyos-eac`, `./eac-boot/install-eac-boot --dry-run` and `sudo ./eac-boot/install-eac-boot`, then start Gentoo EAC and run `sudo ./eac-boot/eac-check`. The download stops before it changes anything if the NVIDIA versions differ.
 - **Going back:** when a different kernel version is unpacked, the previous files are kept in `eac-boot/staging.previous`. `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` installs them again.
 - **Repairing:** `sudo ./eac-boot/install-eac-boot` puts every file of the Fortnite boot back from this folder, so keep the folder. Run it also after you change your kernel options or your root file system, because the boot entry is a copy made at install time.
-- **Kernel clean-up tools:** the EAC kernel has its modules in `/usr/lib/modules` but its kernel image on the EFI partition, so a tool such as `eclean-kernel` may take the modules for leftovers. Whether it does has not been tested. Run such tools in their pretend mode first; if the modules are removed, repair as above.
+- **Kernel clean-up tools:** the EAC kernel's image is on the EFI partition and not in `/boot`, so `eclean-kernel` would take its modules for leftovers, and the `loader` folder on the EFI partition makes that tool abort. `install-eac-boot` prevents both: it keeps a copy of the signed kernel as `/boot/bzImage-9999-eac-<version>`, and writes `/etc/xdg/eclean-kernel.rc` with `-L std` if `eclean-kernel` is installed and has no settings file. The EAC kernel then counts as one of the kernels `eclean-kernel -n` keeps, so raise that number by one. On the tested machine, `eclean-kernel --pretend` then listed only old Gentoo kernels; an actual clean-up has not been run. `eac-check` reports whether the protection is in place and whether the modules are still there.
 - **Firmware updates:** a firmware (BIOS) update can reset the Secure Boot keys and the boot entries. Repair as above to get the entry back, then repeat step 6 without `sbctl create-keys`, since your keys still exist in `/var/lib/sbctl`.
 - **Epic updates its service or changes its requirements:** `sudo ./eac-boot/eac-check` shows the state of the machine. `eac-openrc/README.md` lists the `systemctl` calls the adapter knows; an update of Epic's service may make others, and they are recorded in the system log under the tag `eac-openrc-systemctl`.
 
@@ -293,10 +295,10 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
    ```
 
    ```bash
-   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/initramfs-*-cachyos-eac.img /usr/share/cachyos-eac /var/lib/eac-gentoo
+   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`).
+5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), and `/etc/xdg/eclean-kernel.rc` if its first line says it was added by `install-eac-boot`.
 
 ## What was tested
 

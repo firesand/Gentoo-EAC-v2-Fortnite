@@ -254,6 +254,30 @@ else
     fi
 fi
 
+# ----------------------------------------------------------- installed files
+# These can be checked from the normal boot too, before restarting into the EAC boot.
+section "Installed files"
+installed=$(sed -n 's/^KERNEL_RELEASE=//p' /var/lib/eac-gentoo/state 2>/dev/null)
+if [ -z "$installed" ]; then
+    fail "No record of an installed EAC kernel (/var/lib/eac-gentoo/state)"
+    hint "Run install-eac-boot."
+else
+    if [ -d "/usr/lib/modules/$installed/kernel" ]; then
+        ok "The modules of the EAC kernel are in place ($installed)"
+    else
+        fail "The modules of the EAC kernel are missing (/usr/lib/modules/$installed)"
+        hint "Something removed them, for example a kernel clean-up. Repair: sudo ./install-eac-boot"
+    fi
+    if command -v eclean-kernel >/dev/null; then
+        if [ -e "/boot/bzImage-9999-eac-$installed" ]; then
+            ok "Kernel clean-up tools will leave the EAC kernel alone"
+        else
+            fail "A kernel clean-up could remove the EAC kernel's modules, or abort"
+            hint "Run install-eac-boot again; current versions protect against this."
+        fi
+    fi
+fi
+
 # ------------------------------------------------------------------- service
 section "Easy Anti-Cheat service"
 if [ -x /usr/local/bin/easyanticheat_eos ]; then
