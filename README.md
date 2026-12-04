@@ -239,8 +239,15 @@ In the tested run the library setting was present. Whether the launcher needs it
 
 ## Keeping it working
 
-- **New EAC kernel from CachyOS:** run `./eac-boot/fetch-cachyos-eac`, then `sudo ./eac-boot/install-eac-boot`. The previous EAC kernel is replaced.
-- **CachyOS moves to a newer NVIDIA driver:** the download script reports the mismatch. Change the mask, install exactly that driver version on Gentoo, then run the two scripts.
+Your normal Gentoo boot does not depend on any of this. Its boot loader and kernels are never touched, so it keeps starting whatever happens to the Fortnite boot (with Secure Boot off, unless your own boot chain is signed).
+
+- **Gentoo's own kernel:** update it as usual. It lives beside the EAC kernel and neither affects the other. NVIDIA modules for your own kernel are rebuilt at the pinned driver version.
+- **The NVIDIA driver:** it stays at the masked version. Before raising it, see what CachyOS builds for with `./eac-boot/fetch-cachyos-eac --list`; put `EAC_NVIDIA_VERSION=x.y.z` in front to test a version you plan to install. Raise the driver on Gentoo and the EAC kernel together, never one alone.
+- **A new EAC kernel from CachyOS:** you need it only when Epic or the driver calls for it. `--list` shows whether a different kernel is offered and whether it fits this system, without changing anything. To install it, run `./eac-boot/fetch-cachyos-eac`, `./eac-boot/install-eac-boot --dry-run` and `sudo ./eac-boot/install-eac-boot`, then start Gentoo EAC and run `sudo ./eac-boot/eac-check`. The download stops before it changes anything if the NVIDIA versions differ.
+- **Going back:** when a different kernel version is unpacked, the previous files are kept in `eac-boot/staging.previous`. `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` installs them again.
+- **Repairing:** `sudo ./eac-boot/install-eac-boot` puts every file of the Fortnite boot back from this folder, so keep the folder. Run it also after you change your kernel options or your root file system, because the boot entry is a copy made at install time.
+- **Kernel clean-up tools:** the EAC kernel has its modules in `/usr/lib/modules` but its kernel image on the EFI partition, so a tool such as `eclean-kernel` may take the modules for leftovers. Whether it does has not been tested. Run such tools in their pretend mode first; if the modules are removed, repair as above.
+- **Firmware updates:** a firmware (BIOS) update can reset the Secure Boot keys and the boot entries. Repair as above to get the entry back, then repeat step 6 without `sbctl create-keys`, since your keys still exist in `/var/lib/sbctl`.
 - **Epic updates its service or changes its requirements:** `sudo ./eac-boot/eac-check` shows the state of the machine. `eac-openrc/README.md` lists the `systemctl` calls the adapter knows; an update of Epic's service may make others, and they are recorded in the system log under the tag `eac-openrc-systemctl`.
 
 ## When something goes wrong

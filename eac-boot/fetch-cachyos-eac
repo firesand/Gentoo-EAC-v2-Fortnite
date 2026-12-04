@@ -7,8 +7,16 @@
 # Run it as your normal user. It writes only into this folder (packages/ and
 # staging/) and changes nothing on the system.
 #
-#   ./fetch-cachyos-eac --list    show what would be downloaded, download nothing
+#   ./fetch-cachyos-eac --list    show what CachyOS offers and whether it fits this
+#                                 system; download nothing, change nothing
 #   ./fetch-cachyos-eac           download, check and unpack
+#
+# It refuses to go ahead when CachyOS's NVIDIA modules need a different driver
+# version than Gentoo has, so the files of a working setup are never replaced by
+# ones that cannot be used. When a different kernel version is unpacked, the
+# previous files are kept in ./staging.previous for going back.
+# EAC_NVIDIA_VERSION=x.y.z compares against that driver version instead of the
+# installed one, to check before you upgrade the driver on Gentoo.
 set -euo pipefail
 export LC_ALL=C
 
@@ -46,6 +54,7 @@ done
 # NVIDIA modules are needed exactly when Gentoo's NVIDIA driver is installed.
 nvidia_gentoo=$(find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null \
                 | sed -E 's/^nvidia-drivers-//; s/-r[0-9]+$//' | head -1)
+nvidia_gentoo=${EAC_NVIDIA_VERSION:-$nvidia_gentoo}
 case "${EAC_NVIDIA:-auto}" in
     auto) if [ -n "$nvidia_gentoo" ]; then want_nvidia=1; else want_nvidia=0; fi ;;
     yes)  want_nvidia=1 ;;
@@ -91,9 +100,44 @@ if [ "$want_nvidia" -eq 0 ]; then
     note "No NVIDIA modules: x11-drivers/nvidia-drivers is not installed (or EAC_NVIDIA=no)."
 fi
 
+# Compare with this system before anything is downloaded or replaced.
+nvidia_needed=""
+if [ "$want_nvidia" -eq 1 ]; then
+    nvidia_entry=$(bsdtar -tf "$pkgdir/cachyos.db" | grep -E "^${NVIDIA_PACKAGE}-[0-9][^/]*/desc\$" || true)
+    nvidia_needed=$(bsdtar -xOf "$pkgdir/cachyos.db" "$nvidia_entry" \
+        | awk '/^%DEPENDS%$/ { on = 1; next } /^%/ { on = 0 } on && /^nvidia-utils=/ { sub(/^nvidia-utils=/, ""); print; exit }')
+fi
+installed_kernel=$(sed -n 's/^KERNEL_RELEASE=//p' /var/lib/eac-gentoo/state 2>/dev/null || true)
+offered_kernel=${version[linux-cachyos-eac]}-cachyos-eac
+
+say "Compared with this system"
+note "EAC kernel installed here:   ${installed_kernel:-none}"
+note "EAC kernel CachyOS offers:   $offered_kernel"
+nvidia_mismatch=0
+if [ "$want_nvidia" -eq 1 ]; then
+    note "NVIDIA driver it is built for: ${nvidia_needed:-not stated in the index}"
+    note "NVIDIA driver on Gentoo:       ${nvidia_gentoo:-not installed}"
+    if [ -n "$nvidia_needed" ] && [ "$nvidia_needed" != "$nvidia_gentoo" ]; then
+        nvidia_mismatch=1
+    fi
+fi
+if [ "$nvidia_mismatch" -eq 1 ]; then
+    note "Result: NOT usable yet. Gentoo needs x11-drivers/nvidia-drivers-$nvidia_needed first"
+    note "(or wait until CachyOS builds for ${nvidia_gentoo:-your version})."
+elif [ "$installed_kernel" = "$offered_kernel" ]; then
+    note "Result: you already have this kernel. Nothing to update."
+else
+    note "Result: this kernel fits this system and can be installed."
+fi
+
 if [ "$list_only" -eq 1 ]; then
     note "Nothing was downloaded (--list)."
     exit 0
+fi
+if [ "$nvidia_mismatch" -eq 1 ]; then
+    echo
+    echo "Stopped before downloading. Your current files in $staging were left as they are." >&2
+    exit 3
 fi
 
 say "Downloading and checking the packages"
@@ -114,6 +158,18 @@ done
 say "Unpacking into $staging"
 if [ -e "$staging" ] && [ -n "$(ls -A "$staging" 2>/dev/null)" ] && [ ! -f "$staging/EAC-STAGING-INFO" ]; then
     die "$staging exists and was not created by this script. Remove it yourself or choose another folder."
+fi
+# Keep the files of a different kernel version, so that it can be installed again.
+if [ -f "$staging/EAC-STAGING-INFO" ]; then
+    old_version=$(sed -n 's/^PACKAGE_VERSION=//p' "$staging/EAC-STAGING-INFO")
+    if [ -n "$old_version" ] && [ "$old_version" != "${version[linux-cachyos-eac]}" ]; then
+        if [ -e "$staging.previous" ] && [ ! -f "$staging.previous/EAC-STAGING-INFO" ]; then
+            die "$staging.previous exists and was not created by this script. Remove it yourself."
+        fi
+        rm -rf -- "$staging.previous"
+        mv -- "$staging" "$staging.previous"
+        note "Kept the previous files ($old_version) in $staging.previous"
+    fi
 fi
 rm -rf -- "$staging"
 mkdir -p "$staging"
@@ -184,3 +240,6 @@ if [ "$want_nvidia" -eq 1 ] && [ "$nvidia_module" != "$nvidia_gentoo" ]; then
     exit 3
 fi
 say "Done. The files are ready in $staging. Next: ./install-eac-boot --dry-run"
+if [ -f "$staging.previous/EAC-STAGING-INFO" ]; then
+    note "To go back to the previous kernel later: sudo EAC_STAGING=$staging.previous $here/install-eac-boot"
+fi

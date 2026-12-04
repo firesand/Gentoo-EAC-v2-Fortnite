@@ -241,8 +241,15 @@ Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah pe
 
 ## Menjaga agar Tetap Berfungsi
 
-- **Kernel EAC baru dari CachyOS:** jalankan `./eac-boot/fetch-cachyos-eac`, lalu `sudo ./eac-boot/install-eac-boot`. Kernel EAC sebelumnya digantikan.
-- **CachyOS beralih ke pengandar NVIDIA yang lebih baru:** skrip pengunduh melaporkan ketidakcocokan versi. Ubah isi `package.mask`, pasang versi pengandar yang sama persis di Gentoo, lalu jalankan kedua skrip tersebut.
+*Boot* Gentoo biasa Anda tidak bergantung pada semua hal ini. Pemuat *boot* dan kernelnya tidak pernah diubah, sehingga Gentoo biasa tetap dapat dijalankan apa pun yang terjadi pada *boot* Fortnite (dengan Secure Boot nonaktif, kecuali jika rantai *boot* Anda sendiri sudah ditandatangani).
+
+- **Kernel Gentoo sendiri:** perbarui seperti biasa. Kernel itu berdampingan dengan kernel EAC dan keduanya tidak saling memengaruhi. Modul NVIDIA untuk kernel Anda sendiri dibangun ulang pada versi pengandar yang dikunci.
+- **Pengandar NVIDIA:** versinya tetap pada versi yang dikunci melalui `package.mask`. Sebelum menaikkannya, lihat versi yang dipakai CachyOS dengan `./eac-boot/fetch-cachyos-eac --list`; tambahkan `EAC_NVIDIA_VERSION=x.y.z` di depan perintah untuk menguji versi yang hendak Anda pasang. Naikkan pengandar di Gentoo dan kernel EAC secara bersamaan, jangan hanya salah satunya.
+- **Kernel EAC baru dari CachyOS:** Anda hanya memerlukannya jika Epic atau pengandar menuntutnya. Opsi `--list` menunjukkan apakah ada kernel lain yang ditawarkan dan apakah kernel itu cocok dengan sistem ini, tanpa mengubah apa pun. Untuk memasangnya, jalankan `./eac-boot/fetch-cachyos-eac`, `./eac-boot/install-eac-boot --dry-run`, dan `sudo ./eac-boot/install-eac-boot`, lalu jalankan Gentoo EAC dan `sudo ./eac-boot/eac-check`. Pengunduhan berhenti sebelum mengubah apa pun jika versi NVIDIA berbeda.
+- **Kembali ke versi sebelumnya:** ketika versi kernel yang berbeda dibongkar, berkas sebelumnya disimpan di `eac-boot/staging.previous`. Perintah `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` memasangnya kembali.
+- **Perbaikan:** `sudo ./eac-boot/install-eac-boot` mengembalikan semua berkas *boot* Fortnite dari folder ini, jadi simpanlah folder ini. Jalankan juga perintah itu setelah Anda mengubah opsi kernel atau sistem berkas *root*, karena entri *boot* merupakan salinan yang dibuat pada saat pemasangan.
+- **Perkakas pembersih kernel:** modul kernel EAC berada di `/usr/lib/modules`, sedangkan berkas kernelnya berada di partisi EFI, sehingga perkakas seperti `eclean-kernel` mungkin menganggap modul itu sebagai sisa. Hal ini belum diuji. Jalankan perkakas semacam itu dalam mode simulasi terlebih dahulu; jika modul terhapus, lakukan perbaikan seperti di atas.
+- **Pembaruan *firmware*:** pembaruan *firmware* (BIOS) dapat mengembalikan kunci Secure Boot dan entri *boot* ke keadaan awal. Lakukan perbaikan seperti di atas untuk mendapatkan kembali entrinya, lalu ulangi langkah 6 tanpa `sbctl create-keys`, sebab kunci Anda masih tersimpan di `/var/lib/sbctl`.
 - **Epic memperbarui layanannya atau mengubah persyaratannya:** `sudo ./eac-boot/eac-check` menampilkan keadaan komputer. Berkas `eac-openrc/README.md` memuat daftar panggilan `systemctl` yang dikenali adaptor; pembaruan layanan Epic mungkin melakukan panggilan lain, dan panggilan itu tercatat pada log sistem dengan label `eac-openrc-systemctl`.
 
 ## Jika Terjadi Masalah
