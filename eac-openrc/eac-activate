@@ -1,0 +1,474 @@
+#!/usr/bin/python3 -I
+"""Start Epic's Easy Anti-Cheat service on demand on a system without systemd.
+
+systemd would hold a listening socket, start the service when a game connects,
+hand the socket over as file descriptor 3 and wait for the service to report
+that it is ready.  This program does those four things and nothing else.  It
+runs Epic's own unmodified program and changes nothing that Easy Anti-Cheat
+checks.
+
+The defaults below match the unit files embedded in Epic's setup program
+(version 0.1.7, read on 2026-12-04).  Run with --check after Epic's installer
+has run: it compares them with the unit files the installer actually wrote.
+"""
+
+import argparse
+import collections
+import ctypes
+import errno
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import sys
+import tempfile
+import time
+
+# --- defaults (all can be changed in /etc/conf.d/easyanticheat_eos) ---------
+SOCKET_NAME = "easyanticheat_eos"            # ListenSequentialPacket=@easyanticheat_eos
+SOCKET_TYPE = "seqpacket"
+DAEMON = "/usr/local/bin/easyanticheat_eos"  # ExecStart=
+DAEMON_ENV = ("EAC_MODE_SERVICE=1",)         # Environment=
+FD_NAME = "easyanticheat_eos.socket"         # systemd's default name for the handed-over socket
+SERVICE_TYPE = "notify"                      # Type=notify, NotifyAccess=main
+NONBLOCKING = True                           # NonBlocking=yes
+LIB_DIR = "/usr/local/libexec/eac-openrc/lib"
+RUNTIME_DIR = "/run"
+READY_TIMEOUT = 90.0      # Epic's unit says TimeoutStartSec=10; waiting longer does no harm
+STOP_TIMEOUT = 30.0
+BURST, BURST_WINDOW = 20, 10.0  # StartLimitBurst=20, StartLimitIntervalSec=10
+UNIT_DIRS = ("/etc/systemd/system", "/usr/local/lib/systemd/system",
+             "/usr/lib/systemd/system", "/lib/systemd/system")
+SERVICE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+SOCK_TYPES = {"seqpacket": socket.SOCK_SEQPACKET, "stream": socket.SOCK_STREAM}
+PR_SET_PDEATHSIG = 1
+
+stop_requested = False
+
+
+def log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+def fatal(message, code=1):
+    log("ERROR: " + message)
+    raise SystemExit(code)
+
+
+def yes_no(value):
+    if value.lower() in ("yes", "true", "1", "on"):
+        return True
+    if value.lower() in ("no", "false", "0", "off"):
+        return False
+    raise argparse.ArgumentTypeError("expected yes or no")
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--socket-name", default=SOCKET_NAME)
+    p.add_argument("--socket-type", default=SOCKET_TYPE, choices=sorted(SOCK_TYPES))
+    p.add_argument("--daemon", default=DAEMON)
+    p.add_argument("--daemon-arg", action="append", default=[])
+    p.add_argument("--env", action="append", default=None, metavar="KEY=VALUE")
+    p.add_argument("--fd-name", default=FD_NAME)
+    p.add_argument("--service-type", default=SERVICE_TYPE, choices=("notify", "simple"))
+    p.add_argument("--nonblocking", default=NONBLOCKING, type=yes_no)
+    p.add_argument("--lib-dir", default=LIB_DIR)
+    p.add_argument("--runtime-dir", default=RUNTIME_DIR)
+    p.add_argument("--ready-timeout", default=READY_TIMEOUT, type=float)
+    p.add_argument("--stop-timeout", default=STOP_TIMEOUT, type=float)
+    p.add_argument("--unit-dir", action="append", default=None,
+                   help="where to look for Epic's unit files (for --check)")
+    p.add_argument("--check", action="store_true",
+                   help="print the settings, compare them with Epic's unit files, and exit")
+    args = p.parse_args(argv)
+    if args.env is None:
+        args.env = list(DAEMON_ENV)
+    for item in args.env:
+        if "=" not in item or item.startswith("="):
+            p.error(f"--env needs KEY=VALUE, got {item!r}")
+    if not os.path.isabs(args.daemon):
+        p.error("--daemon must be an absolute path")
+    args.unit_dirs = tuple(args.unit_dir) if args.unit_dir else UNIT_DIRS
+    return args
+
+
+# --- safety checks ----------------------------------------------------------
+
+def root_only_problem(path):
+    """Return why `path` could be changed by a non-root user, or None."""
+    if os.geteuid() != 0:
+        return None          # unprivileged test runs: nothing to protect
+    for item in (path, os.path.dirname(path) or "/"):
+        try:
+            st = os.stat(item)
+        except OSError as exc:
+            return f"{item}: {exc.strerror}"
+        if st.st_uid != 0:
+            return f"{item} is not owned by root"
+        if st.st_mode & 0o022:
+            return f"{item} is writable by group or others"
+    return None
+
+
+def daemon_problem(args):
+    if not os.path.isfile(args.daemon):
+        return f"{args.daemon} does not exist (has Epic's installer been run?)"
+    if not os.access(args.daemon, os.X_OK):
+        return f"{args.daemon} is not executable"
+    return root_only_problem(args.daemon)
+
+
+def service_path():
+    """PATH for Epic's service.  It calls systemctl itself (for example when it updates),
+    so the stand-in that sits next to this program comes first, for the service only."""
+    stand_in = os.path.join(os.path.dirname(os.path.realpath(__file__)), "bin")
+    if os.path.isfile(os.path.join(stand_in, "systemctl")):
+        problem = root_only_problem(os.path.join(stand_in, "systemctl"))
+        if problem is None:
+            return stand_in + ":" + SERVICE_PATH
+        log(f"WARNING: not offering the systemctl stand-in to the service: {problem}")
+    return SERVICE_PATH
+
+
+def usable_lib_dir(args):
+    """The private library folder, if it holds a libsystemd.so.0 that is safe to load."""
+    lib = os.path.join(args.lib_dir, "libsystemd.so.0")
+    if not os.path.exists(lib):
+        return None
+    problem = root_only_problem(os.path.realpath(lib)) or root_only_problem(lib)
+    if problem:
+        log(f"WARNING: ignoring {args.lib_dir}: {problem}")
+        return None
+    return args.lib_dir
+
+
+# --- comparison with Epic's unit files --------------------------------------
+
+def read_unit(path):
+    """Very small reader: {section: [(key, value), ...]}.  Not a general unit parser."""
+    sections, current = collections.defaultdict(list), None
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = line[1:-1]
+                continue
+            match = re.match(r"([A-Za-z0-9]+)\s*=\s*(.*)$", line)
+            if match and current:
+                sections[current].append((match.group(1), match.group(2).strip()))
+    return sections
+
+
+def find_unit(args, name):
+    for directory in args.unit_dirs:
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def compare_with_units(args):
+    """Log every place where Epic's unit files disagree with the adapter's settings.
+    Returns the number of disagreements, or None when no unit file was found."""
+    socket_unit = args.fd_name if args.fd_name.endswith(".socket") else args.socket_name + ".socket"
+    service_unit = socket_unit[:-len(".socket")] + ".service"
+    found, differences, ignored = [], [], []
+    conf = "/etc/conf.d/easyanticheat_eos"
+
+    path = find_unit(args, socket_unit)
+    if path:
+        found.append(path)
+        listen = {"ListenSequentialPacket": "seqpacket", "ListenStream": "stream",
+                  "ListenDatagram": "datagram"}
+        for key, value in read_unit(path).get("Socket", []):
+            if key in listen:
+                if listen[key] != args.socket_type:
+                    differences.append(f"{path}: socket type is {listen[key]}, adapter uses "
+                                       f"{args.socket_type} (EAC_SOCKET_TYPE in {conf})")
+                if value != "@" + args.socket_name:
+                    differences.append(f"{path}: address is {value}, adapter listens on "
+                                       f"@{args.socket_name} (EAC_SOCKET_NAME in {conf})")
+            elif key.startswith("Listen"):
+                differences.append(f"{path}: {key}={value} is a kind of socket this adapter cannot provide")
+            elif key == "Accept" and value.lower() in ("yes", "true", "1", "on"):
+                differences.append(f"{path}: Accept=yes (one service per connection), which this adapter does not do")
+            else:
+                ignored.append(f"{key}={value}")
+
+    path = find_unit(args, service_unit)
+    if path:
+        found.append(path)
+        unit_env = []
+        for key, value in read_unit(path).get("Service", []):
+            if key == "ExecStart":
+                words = shlex.split(value.lstrip("-@:+!"))
+                if words and words[0] != args.daemon:
+                    differences.append(f"{path}: starts {words[0]}, adapter starts {args.daemon} "
+                                       f"(EAC_DAEMON in {conf})")
+                if words[1:] != args.daemon_arg:
+                    differences.append(f"{path}: arguments are {words[1:]}, adapter passes {args.daemon_arg}")
+            elif key == "Type":
+                if value != args.service_type:
+                    differences.append(f"{path}: Type={value}, adapter uses {args.service_type} "
+                                       f"(EAC_SERVICE_TYPE in {conf})")
+            elif key == "NonBlocking":
+                unit_nonblocking = value.lower() in ("yes", "true", "1", "on")
+                if unit_nonblocking != args.nonblocking:
+                    differences.append(f"{path}: NonBlocking={value}, adapter uses "
+                                       f"{'yes' if args.nonblocking else 'no'} (EAC_NONBLOCKING in {conf})")
+            elif key == "Environment":
+                unit_env.extend(shlex.split(value))
+            else:
+                ignored.append(f"{key}={value}")
+        if sorted(unit_env) != sorted(args.env):
+            differences.append(f"{path}: environment is {sorted(unit_env)}, adapter sets "
+                               f"{sorted(args.env)} (EAC_DAEMON_ENV in {conf})")
+
+    if not found:
+        log("No unit files from Epic's installer found in " + ", ".join(args.unit_dirs)
+            + "; the adapter's settings could not be compared with them.")
+        return None
+    for line in differences:
+        log("WARNING: " + line)
+    if ignored:
+        log("Settings in Epic's unit files that this adapter does not apply: " + "; ".join(ignored))
+    if not differences:
+        log("The adapter's settings agree with " + " and ".join(found) + ".")
+    return len(differences)
+
+
+def report(args):
+    log(f"socket: @{args.socket_name} ({args.socket_type}, "
+        f"{'non-blocking' if args.nonblocking else 'blocking'}), handed over as '{args.fd_name}'")
+    log(f"service: {args.daemon} {' '.join(args.daemon_arg)}".rstrip()
+        + f" (type {args.service_type}), environment: {' '.join(args.env) or '(none)'}")
+    problem = daemon_problem(args)
+    log("service program: " + (f"NOT USABLE: {problem}" if problem else "present"))
+    lib_dir = usable_lib_dir(args)
+    log("private libsystemd.so.0: " + (f"in {lib_dir}" if lib_dir
+                                        else f"none in {args.lib_dir} (the system's own libraries are used)"))
+    return compare_with_units(args)
+
+
+# --- sockets ----------------------------------------------------------------
+
+def make_listener(args):
+    sock = socket.socket(socket.AF_UNIX, SOCK_TYPES[args.socket_type])
+    try:
+        sock.bind("\0" + args.socket_name)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            fatal(f"socket @{args.socket_name} is already in use. Another copy of this adapter, or "
+                  "Epic's service left over from an earlier run, still holds it. Stop that first "
+                  f"(rc-service easyanticheat_eos stop; pkill -f '^{args.daemon}').")
+        raise
+    sock.listen(socket.SOMAXCONN)
+    # The blocking mode travels with the socket to the service, as systemd's NonBlocking= does.
+    sock.setblocking(not args.nonblocking)
+    return sock
+
+
+def make_notify_socket(args):
+    directory = tempfile.mkdtemp(prefix="eac-openrc-", dir=args.runtime_dir)   # mode 0700
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    try:
+        sock.bind(os.path.join(directory, "notify"))
+    except OSError as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        fatal(f"cannot create the readiness socket in {directory}: {exc}. "
+              "Use a short --runtime-dir such as /run.")
+    sock.setblocking(False)
+    return sock, directory
+
+
+def drain_pending(listener):
+    """Close connections nobody will serve, so a failed start is not retried forever."""
+    closed = 0
+    while select.select([listener], [], [], 0)[0]:
+        try:
+            conn, _ = listener.accept()
+        except (BlockingIOError, InterruptedError):
+            break
+        conn.close()
+        closed += 1
+    if closed:
+        log(f"closed {closed} waiting connection(s); the game will report that the service is unavailable")
+
+
+def read_notifications(notify, main_pid):
+    """Return the notification lines sent by the service's main process (NotifyAccess=main)."""
+    lines = []
+    while True:
+        try:
+            data, ancillary, _, _ = notify.recvmsg(8192, socket.CMSG_SPACE(struct.calcsize("3i")))
+        except (BlockingIOError, InterruptedError):
+            return lines
+        sender = None
+        for level, kind, payload in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and len(payload) >= 12:
+                sender = struct.unpack("3i", payload[:12])[0]
+        if sender == main_pid:
+            lines.extend(data.decode("utf-8", "replace").splitlines())
+
+
+# --- running the service ----------------------------------------------------
+
+def child_exec(args, listener, notify_path, lib_dir, path):
+    """Runs in the forked child: become Epic's service.  Never returns."""
+    try:
+        signal.set_wakeup_fd(-1)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD, signal.SIGXFSZ):
+            signal.signal(sig, signal.SIG_DFL)
+        # If this adapter dies, the service must not live on holding the socket.
+        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        if os.getppid() == 1:
+            os._exit(125)                      # the adapter is already gone
+        if listener.fileno() != 3:
+            os.dup2(listener.fileno(), 3)
+        os.set_inheritable(3, True)
+        null = os.open("/dev/null", os.O_RDONLY)
+        os.dup2(null, 0)
+        os.closerange(4, 65536)
+        env = {"PATH": path,
+               "LISTEN_PID": str(os.getpid()),   # must be the service's own pid
+               "LISTEN_FDS": "1",
+               "LISTEN_FDNAMES": args.fd_name}
+        if args.service_type == "notify":
+            env["NOTIFY_SOCKET"] = notify_path
+        if lib_dir:
+            env["LD_LIBRARY_PATH"] = lib_dir
+        for item in args.env:
+            key, _, value = item.partition("=")
+            env[key] = value
+        os.chdir("/")
+        os.execve(args.daemon, [args.daemon] + args.daemon_arg, env)
+    except BaseException as exc:               # noqa: BLE001 - must not fall back into the parent's code
+        try:
+            os.write(2, f"eac-activate: could not start {args.daemon}: {exc}\n".encode())
+        finally:
+            os._exit(126)
+
+
+def run_session(args, listener, notify, notify_path, wake):
+    """Start the service once and stay with it until it exits.  True if it became ready."""
+    problem = daemon_problem(args)
+    if problem:
+        log("ERROR: cannot start the service: " + problem)
+        return False
+    lib_dir = usable_lib_dir(args)
+    path = service_path()
+    read_notifications(notify, -1)             # forget messages from an earlier run
+
+    pid = os.fork()
+    if pid == 0:
+        child_exec(args, listener, notify_path, lib_dir, path)
+    log(f"a client connected; started {args.daemon} as pid {pid}")
+
+    ready = args.service_type != "notify"
+    started = time.monotonic()
+    kill_at = None
+    status = None
+    while status is None:
+        select.select([notify, wake], [], [], 0.5)
+        try:
+            os.read(wake, 512)
+        except BlockingIOError:
+            pass
+        for line in read_notifications(notify, pid):
+            if line == "READY=1" and not ready:
+                ready = True
+                log(f"service reported ready after {time.monotonic() - started:.1f}s")
+            elif line.startswith(("STATUS=", "ERRNO=", "STOPPING=")):
+                log("service: " + line)
+        done, raw = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = os.waitstatus_to_exitcode(raw)
+            break
+        now = time.monotonic()
+        if kill_at is None:
+            if stop_requested:
+                log("stop requested; asking the service to end")
+                os.kill(pid, signal.SIGTERM)
+                kill_at = now + args.stop_timeout
+            elif not ready and now - started > args.ready_timeout:
+                log(f"ERROR: the service did not report ready within {args.ready_timeout:.0f}s; ending it")
+                os.kill(pid, signal.SIGTERM)
+                kill_at = now + 10
+        elif now > kill_at:
+            log("the service ignored the request to end; killing it")
+            os.kill(pid, signal.SIGKILL)
+            kill_at = now + 3600
+
+    how = f"exit code {status}" if status >= 0 else f"signal {signal.Signals(-status).name}"
+    if ready:
+        log(f"service ended ({how}) after {time.monotonic() - started:.0f}s; waiting for the next game start")
+    else:
+        log(f"ERROR: service ended ({how}) before it reported ready")
+    return ready
+
+
+def on_stop(signum, _frame):
+    global stop_requested
+    stop_requested = True
+
+
+def main(argv):
+    args = parse_args(argv)
+    if args.check:
+        differences = report(args)
+        return 1 if differences else 0
+
+    log("eac-activate starting (socket activation for Epic's Easy Anti-Cheat service)")
+    report(args)
+    listener = make_listener(args)
+    notify, notify_dir = make_notify_socket(args)
+    notify_path = os.path.join(notify_dir, "notify")
+
+    wake, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGCHLD, lambda *_: None)   # only to wake the wait loop
+
+    recent = collections.deque()
+    try:
+        log(f"listening on @{args.socket_name}")
+        while not stop_requested:
+            readable, _, _ = select.select([listener, wake], [], [], None)
+            if wake in readable:
+                try:
+                    os.read(wake, 512)
+                except BlockingIOError:
+                    pass
+            if stop_requested or listener not in readable:
+                continue
+            now = time.monotonic()
+            while recent and now - recent[0] > BURST_WINDOW:
+                recent.popleft()
+            if len(recent) >= BURST:
+                log(f"ERROR: the service was started {BURST} times in {BURST_WINDOW:.0f}s; not retrying "
+                    "for the connections that are waiting")
+                drain_pending(listener)
+                recent.clear()
+                continue
+            recent.append(now)
+            if not run_session(args, listener, notify, notify_path, wake):
+                drain_pending(listener)
+    finally:
+        listener.close()
+        notify.close()
+        shutil.rmtree(notify_dir, ignore_errors=True)
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

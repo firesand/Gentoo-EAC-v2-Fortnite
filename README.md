@@ -1,0 +1,317 @@
+# Gentoo EAC v2 (Fortnite)
+
+A Gentoo tutorial for running Fortnite in a way that complies, for now, with Easy Anti-Cheat Linux v2 (EAC v2), including on OpenRC and with NVIDIA graphics.
+
+This guide and its scripts add a second boot entry to an existing Gentoo installation. That entry starts the same Gentoo system with the signed boot manager, kernel and NVIDIA modules that CachyOS publishes for Easy Anti-Cheat Linux v2 (EAC v2). Your normal Gentoo boot, kernel and boot loader are left as they are. On OpenRC, a small adapter also starts Epic's anti-cheat service, which otherwise depends on systemd.
+
+Nothing is spoofed or bypassed. The game sees a genuine CachyOS-signed boot chain with Secure Boot, kernel lockdown, enforced module signatures and the IOMMU on, and it talks to Epic's own unmodified service.
+
+> **Status.** Tested on one machine on 2026-12-04 (details under "What was tested"). Fortnite installed, started and ran. Everything else is untested, and Epic does not list Gentoo as supported. "For now" is meant literally: the setup met EAC v2's requirements on that date, and Epic can change them at any time. Use it at your own risk.
+>
+> The scripts and this guide were written with the help of an AI model (Claude) and tested by the author. Read the scripts before you run them; three of them run as root.
+
+## How it works
+
+EAC v2 checks the whole start-up chain: the firmware must have Secure Boot on and a TPM 2.0, and the boot manager, the kernel and every kernel module must be signed with a key Epic recognizes. A kernel you build yourself cannot qualify, however you sign it.
+
+CachyOS publishes a kernel, NVIDIA modules and a systemd-boot that are signed for this purpose, and [Epic's setup guide](https://www.easy.ac/support/articles#linux-setup) points to CachyOS's instructions. This guide borrows only those signed parts:
+
+```
+firmware (Secure Boot, TPM)
+  └─ "Gentoo EAC" boot entry
+       └─ systemd-boot, signed by CachyOS
+            └─ linux-cachyos-eac kernel, signed by CachyOS
+                 ├─ NVIDIA modules, signed with that kernel's key (if you use NVIDIA)
+                 └─ your Gentoo system, unchanged
+```
+
+The initramfs is built locally with dracut; it is not part of the signed chain.
+
+## What you need
+
+- x86-64 Gentoo with glibc, started in UEFI mode.
+- TPM 2.0 and the IOMMU (Intel VT-d or AMD-Vi) switched on in the firmware.
+- A firmware that lets you delete the Secure Boot keys ("Setup Mode").
+- `sys-kernel/dracut` and `sys-boot/efibootmgr`.
+- An EFI system partition with 400 MB free. The scripts assume it is mounted at `/boot/efi`; set `EAC_ESP=/your/path` in front of the commands otherwise.
+- Graphics:
+  - **AMD or Intel:** nothing extra. This path of the scripts has not been run on real hardware.
+  - **NVIDIA, GTX 16 / RTX 20 series or newer:** `x11-drivers/nvidia-drivers` must be exactly the version CachyOS built its modules for. The download script tells you both versions.
+  - **Older NVIDIA cards** that need the 580 driver series are not handled by the scripts.
+- Init system:
+  - **OpenRC with elogind:** use the adapter in `eac-openrc/`.
+  - **systemd:** you do not need the adapter. This has not been tested.
+
+Only this layout has been run: GRUB as the main boot loader, dracut, OpenRC with elogind, an ASUS board. If systemd-boot is already your main boot manager, it shares the `loader/` folder on the EFI partition with the entry created here, and the scripts do not handle that.
+
+## Before you start
+
+- **Disk encryption and Windows.** Replacing the Secure Boot keys changes what the TPM measures. BitLocker will ask for its recovery key, and a LUKS volume bound to the TPM will ask for its passphrase. Have them ready.
+- **The revocation list is emptied.** Deleting the keys also deletes the firmware's list of revoked boot files (`dbx`), and these steps do not restore it.
+- **Normal Gentoo will not start while Secure Boot is on**, unless your own boot loader and kernels are signed with your own key. Either switch Secure Boot off for normal Gentoo, or sign them (see the Gentoo Wiki article "Secure Boot").
+- **The Fortnite boot is locked down.** Only modules signed with that kernel load, so nothing you built through Portage for your own kernel is available there (xpadneo, VirtualBox, v4l2loopback and so on). Hibernation and tools that write to low-level hardware registers do not work either.
+- **The NVIDIA driver version is pinned** to what CachyOS built for, in your normal boot too.
+
+## Get the files
+
+```bash
+git clone https://github.com/firesand/Gentoo-EAC-v2-Fortnite.git
+```
+
+```bash
+cd Gentoo-EAC-v2-Fortnite
+```
+
+## Step 1: Epic's anti-cheat service
+
+All commands are run from the folder that contains this README.
+
+On **OpenRC**, install the adapter first. It copies a few files and links elogind's library under the name Epic's programs ask for; it starts nothing.
+
+```bash
+sudo ./eac-openrc/install.sh
+```
+
+Download Epic's setup program. The link is the one on Epic's setup guide ("EAC Linux service").
+
+```bash
+mkdir -p epic && curl -fL -o epic/easyanticheat_eos_setup https://modules-cdn.eac-prod.on.epicgames.com/service/linux_x64/easyanticheat_eos_setup
+```
+
+```bash
+chmod +x epic/easyanticheat_eos_setup
+```
+
+Start the adapter, then run Epic's setup. The two settings in front apply to this one command: where the `systemctl` stand-in is, and where the library is. Run it through `sudo` from your own account, because that is how it learns which user to authorize.
+
+```bash
+sudo rc-update add easyanticheat_eos default
+```
+
+```bash
+sudo rc-service easyanticheat_eos start
+```
+
+```bash
+sudo env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup install standalone
+```
+
+It should end with "Easy Anti-Cheat is now installed" and "Authorized user". Then ask Epic's program, as your normal user, whether everything is in place:
+
+```bash
+env PATH=/usr/local/libexec/eac-openrc/bin:$PATH LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup verify-installation standalone; echo "exit code: $?"
+```
+
+```bash
+sudo tail -n 12 /var/log/easyanticheat_eos.log
+```
+
+You want `exit code: 0`, and in the log "a client connected", "service reported ready" and "service ended".
+
+On **systemd**, skip the adapter and run `sudo ./epic/easyanticheat_eos_setup install standalone` directly.
+
+## Step 2: tools
+
+Install the tools for the next steps. On a stable system they need to be keyworded first.
+
+```bash
+printf '%s\n' 'app-crypt/sbctl ~amd64' 'app-crypt/sbsigntools ~amd64' 'app-crypt/tpm2-tools ~amd64' | sudo tee /etc/portage/package.accept_keywords/eac
+```
+
+```bash
+sudo emerge --ask app-crypt/sbctl app-crypt/sbsigntools app-crypt/tpm2-tools sys-boot/efibootmgr sys-kernel/dracut
+```
+
+## Step 3: download and check CachyOS's files
+
+This runs as your normal user and only writes into `eac-boot/`. It downloads about 160 MB.
+
+```bash
+./eac-boot/fetch-cachyos-eac
+```
+
+The script checks each file against CachyOS's package index, checks the certificate against the fingerprint published in [CachyOS's package sources](https://github.com/CachyOS/CachyOS-PKGBUILDS/tree/master/eac/cachyos-eac-signing-key), and checks the Secure Boot signatures of the kernel and the boot manager.
+
+**NVIDIA only.** If the two NVIDIA versions it prints differ, install exactly the version the modules were built for before you continue. Then stop Portage from moving past it (replace the version with the one printed):
+
+```bash
+echo '>x11-drivers/nvidia-drivers-620.85.02' | sudo tee /etc/portage/package.mask/eac-nvidia
+```
+
+## Step 4: install the boot files
+
+Look first. This changes nothing and prints every step, including the boot entry it will write.
+
+```bash
+./eac-boot/install-eac-boot --dry-run
+```
+
+Then do it.
+
+```bash
+sudo ./eac-boot/install-eac-boot
+```
+
+It copies the EAC kernel's modules to `/usr/lib/modules/`, builds an initramfs with dracut, copies the boot manager, kernel and initramfs to `EFI/cachyos-eac/` on the EFI partition, and creates a firmware entry called **Gentoo EAC** that is not in the boot order. The entry's kernel options are your current ones plus the options EAC checks for. It does not touch your boot loader, your kernels or any key.
+
+## Step 5: first start, Secure Boot still off
+
+Start the new entry once. This sets it for the next start only and reboots.
+
+```bash
+sudo ./eac-boot/eac-entry reboot
+```
+
+Log in and run the check:
+
+```bash
+sudo ./eac-boot/eac-check
+```
+
+Everything under Kernel, IOMMU, NVIDIA and Easy Anti-Cheat service should be `[ OK ]`. Failures about Secure Boot and the certificate are expected at this point. If the system does not come up, reset the machine: your normal Gentoo starts as before.
+
+Put the entry into the boot order behind your normal one, so that the firmware's boot menu offers it. You will need that once Secure Boot is on.
+
+```bash
+sudo ./eac-boot/eac-entry add-to-order
+```
+
+## Step 6: Secure Boot keys
+
+This replaces the factory keys with three sets: your own, Microsoft's and the CachyOS EAC certificate.
+
+1. In the firmware setup, delete the Secure Boot keys so that it enters Setup Mode, and leave Secure Boot off. On the tested ASUS board: **Boot → Secure Boot → Secure Boot Mode: Custom → Key Management → delete all Secure Boot variables**, with **OS Type** on **Other OS**.
+
+2. Back in Linux, confirm `Setup Mode: Enabled`:
+
+   ```bash
+   sudo sbctl status
+   ```
+
+3. Create your keys and enrol all three sets. This is the form for ASUS and Gigabyte boards; for other boards CachyOS's guide recommends an extra option, see [its key enrolment step](https://wiki.cachyos.org/configuration/easy_anti_cheat/).
+
+   ```bash
+   sudo sbctl create-keys
+   ```
+
+   ```bash
+   sudo sbctl enroll-keys --microsoft --custom
+   ```
+
+4. Confirm that `db` lists `CachyOS EAC CA`, and back up `/var/lib/sbctl` somewhere safe.
+
+   ```bash
+   sudo sbctl list-enrolled-keys
+   ```
+
+5. Switch Secure Boot on in the firmware (on the tested board: **OS Type → Windows UEFI Mode**), open the firmware's boot menu and pick **Gentoo EAC**.
+
+6. Run the check again:
+
+   ```bash
+   sudo ./eac-boot/eac-check
+   ```
+
+   It should end with "All checks passed", including "This boot was verified by the CachyOS EAC CA".
+
+Never run `sbctl sign` on the files in `EFI/cachyos-eac/`. A second signature makes EAC reject them; `install-eac-boot` restores the originals.
+
+## Step 7: the launcher and the game
+
+In the Gentoo EAC boot, download the Linux AppImage of the Epic Games Launcher from https://launcher.epicgames.com, make it executable and start it. On OpenRC, put the library setting in front:
+
+```bash
+LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./EpicGamesLauncher-x86_64-*.AppImage
+```
+
+Install Fortnite and start it. On the first start the launcher offers to download its Proton runtime.
+
+In the tested run the library setting was present. Whether the launcher needs it is not known.
+
+## Switching between the two boots
+
+| To do this | Secure Boot in the firmware | Then |
+|---|---|---|
+| Play | On | Pick **Gentoo EAC** in the firmware's boot menu |
+| Normal Gentoo | Off, unless your own boot chain is signed | Starts by itself |
+
+## Keeping it working
+
+- **New EAC kernel from CachyOS:** run `./eac-boot/fetch-cachyos-eac`, then `sudo ./eac-boot/install-eac-boot`. The previous EAC kernel is replaced.
+- **CachyOS moves to a newer NVIDIA driver:** the download script reports the mismatch. Change the mask, install exactly that driver version on Gentoo, then run the two scripts.
+- **Epic updates its service or changes its requirements:** `sudo ./eac-boot/eac-check` shows the state of the machine. `eac-openrc/README.md` lists the `systemctl` calls the adapter knows; an update of Epic's service may make others, and they are recorded in the system log under the tag `eac-openrc-systemctl`.
+
+## When something goes wrong
+
+| What you see | What to do |
+|---|---|
+| Epic's setup: "error while loading shared libraries: libsystemd.so.0" | It was started without `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib` |
+| `verify-installation` exits with 9 and "The service did not answer" | The adapter is not running: `sudo rc-service easyanticheat_eos start` |
+| `verify-installation` exits with 22 | Your user is not authorized. Run Epic's setup again through `sudo` from your own account |
+| "Secure Boot Violation" when starting normal Gentoo | Expected with Secure Boot on and an unsigned boot loader. Switch Secure Boot off |
+| "Secure Boot Violation" when starting Gentoo EAC | The keys were not enrolled as described. Delete them and repeat step 6 |
+| `eac-check`: the NVIDIA module is not loaded | `sudo dmesg \| grep -i -E 'nvidia\|module verification'` in the EAC boot; check that the driver versions match |
+| `eac-check`: the boot was "also verified by" your own key | Something in the EAC chain was signed with your key. Run `install-eac-boot` again |
+| The game says it only recognizes the keys of supported distributions | You are not in the Gentoo EAC boot, or `eac-check` reports a failure |
+
+## Removing it
+
+1. In the firmware, restore the factory Secure Boot keys and switch Secure Boot back to how you had it.
+2. Remove Epic's service, then the adapter:
+
+   ```bash
+   sudo env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib /usr/local/bin/easyanticheat_eos uninstall standalone
+   ```
+
+   ```bash
+   sudo ./eac-openrc/uninstall.sh
+   ```
+
+3. Remove the firmware entry. `eac-entry show` prints its number; use it in place of `XXXX`.
+
+   ```bash
+   ./eac-boot/eac-entry show
+   ```
+
+   ```bash
+   sudo efibootmgr -b XXXX -B
+   ```
+
+4. Remove the boot files and the EAC kernel (adjust `/boot/efi` if your EFI partition is elsewhere, and leave out the remount commands if it is not mounted read-only).
+
+   ```bash
+   sudo mount -o remount,rw /boot/efi && sudo rm -rf /boot/efi/EFI/cachyos-eac /boot/efi/loader/entries/gentoo-eac.conf && sudo mount -o remount,ro /boot/efi
+   ```
+
+   ```bash
+   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/initramfs-*-cachyos-eac.img /usr/share/cachyos-eac /var/lib/eac-gentoo
+   ```
+
+5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`).
+
+## What was tested
+
+One machine, on 2026-12-04:
+
+- ASUS ROG MAXIMUS Z790 HERO, Intel Core i9-14900K, NVIDIA GeForce RTX 4090.
+- Gentoo with OpenRC 0.64.1 and elogind 255.24, GRUB 2.16 as the main boot loader, EFI partition at `/boot/efi`, dracut 112.
+- `linux-cachyos-eac` 7.3.7-2 with `linux-cachyos-eac-nvidia-open`, and `x11-drivers/nvidia-drivers` 620.85.02 on Gentoo.
+- `sbctl` 0.18, Epic's anti-cheat service 0.1.7, Epic Games Launcher 0.127.0, which fetched GE-Proton10-34.
+
+What was observed there: `eac-check` reported all checks passed with Secure Boot on; Epic's `verify-installation` returned exit code 0 through the adapter; the launcher's own anti-cheat readiness check reported nothing failing; Fortnite started, ran, and the session ended with exit code 0.
+
+Not tested: AMD or Intel graphics, a systemd-based Gentoo, other boot loaders or EFI partition layouts, other board vendors, an update of Epic's service, and tournaments (which Epic says are not supported on Linux). The tested installation of Epic's service used an earlier version of the `systemctl` stand-in, which was corrected afterwards; a fresh installation with the current version has not been run from start to finish. The steps under "Removing it" have not been run at all, including Epic's own uninstall through the stand-in.
+
+## Credits and sources
+
+- The CachyOS team, for the EAC kernel, the signed systemd-boot, the certificate and [their guide](https://wiki.cachyos.org/configuration/easy_anti_cheat/). This guide only carries their work over to Gentoo.
+- [Epic's EAC Linux v2 setup guide](https://www.easy.ac/support/articles#linux-setup) and [Epic's eBPF sources](https://github.com/EpicGames/eac-ebpf).
+- [EACv2-Void-Linux](https://github.com/kawaiiepic/EACv2-Void-Linux), for the idea of giving Epic's service socket activation on a non-systemd init. No code was taken from it.
+- [cachy-arch](https://github.com/vylness/cachy-arch), the same approach on Arch Linux, and the NixOS work in [chaotic-cx/nyx](https://github.com/chaotic-cx/nyx/pull/4034).
+- The r/Gentoo user who first reported Fortnite running on Gentoo with OpenRC.
+
+## Licence
+
+The scripts and this guide are released under the MIT License; see `LICENSE`. The files the scripts download from Epic and CachyOS are not part of this project and keep their own terms.
+
+This project is unofficial and is not affiliated with Gentoo, CachyOS or Epic Games.

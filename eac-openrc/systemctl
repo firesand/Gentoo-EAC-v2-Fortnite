@@ -1,0 +1,143 @@
+#!/bin/sh
+# eac-openrc: answers the systemctl commands that Epic's Easy Anti-Cheat setup
+# program uses, by driving the OpenRC service of the same name.
+#
+# The commands were read out of Epic's setup program (version 0.1.7) on
+# 2026-12-04: "systemctl --version", "daemon-reload", "stop easyanticheat_eos.*",
+# "enable", "is-enabled", with the units easyanticheat_eos.socket and
+# easyanticheat_eos.service and the option --quiet.
+# An install, as recorded in Epic's own log on this machine, runs in this order:
+#     systemctl daemon-reload
+#     systemctl start easyanticheat_eos.socket
+#     systemctl --quiet stop easyanticheat_eos.service
+#
+# This is not systemd and must stay off the normal PATH: its folder is put on
+# PATH only for Epic's setup program and for Epic's service.
+#
+# Every call is recorded in the system log under the tag eac-openrc-systemctl,
+# so a command this script does not know shows up there.
+set -u
+set -f      # "easyanticheat_eos.*" is a unit pattern for us, never a file name pattern
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+
+service=easyanticheat_eos
+daemon=/usr/local/bin/easyanticheat_eos
+socket_unit=/usr/lib/systemd/system/easyanticheat_eos.socket
+runlevel=default
+
+record() { logger -t eac-openrc-systemctl -- "$*" 2>/dev/null || :; }
+record "uid $(id -u) called: systemctl $*"
+
+refuse() {
+    record "REFUSED: $1"
+    echo "eac-openrc systemctl: $1" >&2
+    echo "This stand-in only handles Epic's Easy Anti-Cheat units (easyanticheat_eos.socket, easyanticheat_eos.service)." >&2
+    exit 2
+}
+
+now=no
+verb=
+units=
+for arg in "$@"; do
+    case "$arg" in
+        --version)
+            # Epic's setup reads the number after "systemd". 249 is the first version with
+            # the "Upholds=" setting its units use, and the number another non-systemd
+            # adapter is reported to work with.
+            echo "systemd 249 (eac-openrc compatibility probe; OpenRC backend)"
+            exit 0 ;;
+        --now) now=yes ;;
+        -q|--quiet|--system|--no-block|--no-pager|--no-reload|--no-ask-password) ;;
+        -*) refuse "option $arg is not supported" ;;
+        *) if [ -z "$verb" ]; then verb=$arg; else units="$units $arg"; fi ;;
+    esac
+done
+
+[ -n "$verb" ] || refuse "no command given"
+
+installed() { [ -x "/etc/init.d/$service" ]; }
+started()   { rc-service "$service" status >/dev/null 2>&1; }
+enabled()   { rc-update show "$runlevel" 2>/dev/null | grep -q "^ *$service *|"; }
+# Epic's service itself, as opposed to the listening socket.
+daemon_running() { pgrep -x -f "$daemon" >/dev/null 2>&1; }
+
+# systemd keeps Epic's socket started for as long as its unit file exists
+# ("Upholds="). Reloading is the moment it would start it, so do the same.
+if [ "$verb" = daemon-reload ]; then
+    if [ -e "$socket_unit" ] && installed && ! started; then
+        record "daemon-reload: Epic's socket unit exists, starting the OpenRC service"
+        rc-service "$service" start >/dev/null 2>&1 || record "daemon-reload: starting the OpenRC service failed"
+    fi
+    exit 0
+fi
+
+# Which of Epic's units were named. "easyanticheat_eos.*" means both.
+want_socket=no
+want_service=no
+[ -n "$units" ] || refuse "no unit given for $verb"
+for unit in $units; do
+    case "$unit" in
+        easyanticheat_eos.socket)  want_socket=yes ;;
+        easyanticheat_eos.service) want_service=yes ;;
+        'easyanticheat_eos.*')     want_socket=yes; want_service=yes ;;
+        *) refuse "unit $unit is not one of Epic's Easy Anti-Cheat units" ;;
+    esac
+done
+
+need_installed() {
+    installed || { echo "eac-openrc systemctl: /etc/init.d/$service is not installed" >&2; exit 4; }
+}
+
+case "$verb" in
+    is-active)
+        if [ "$want_socket" = yes ] && installed && started; then echo active; exit 0; fi
+        if [ "$want_socket" = no ] && daemon_running; then echo active; exit 0; fi
+        echo inactive; exit 3 ;;
+    is-enabled)
+        if installed && enabled; then echo enabled; exit 0; fi
+        echo disabled; exit 1 ;;
+    status)
+        need_installed
+        if started; then
+            echo "easyanticheat_eos.socket: active (listening), provided by OpenRC service $service"
+            exit 0
+        fi
+        echo "easyanticheat_eos.socket: inactive, provided by OpenRC service $service"
+        exit 3 ;;
+    start)
+        need_installed
+        # Starting only the service unit is what a connecting game causes; nothing to do here.
+        if [ "$want_socket" = yes ] && ! started; then rc-service "$service" start; fi ;;
+    stop)
+        if [ "$want_socket" = yes ]; then
+            # The socket: one OpenRC service holds it, and stopping that also ends
+            # Epic's service. "daemon-reload" or "start" brings it back.
+            if installed && started; then rc-service "$service" stop; fi
+        elif daemon_running; then
+            # Only Epic's service: end it and leave the socket listening, so that the
+            # next connection starts a fresh copy. Epic's setup does this after an install.
+            pkill -TERM -x -f "$daemon" 2>/dev/null || :
+            tries=0
+            while daemon_running && [ "$tries" -lt 50 ]; do
+                sleep 0.2
+                tries=$((tries + 1))
+            done
+            if daemon_running; then
+                record "stop: Epic's service did not end within 10 seconds"
+                exit 1
+            fi
+        fi ;;
+    restart)
+        need_installed
+        rc-service "$service" restart ;;
+    enable)
+        need_installed
+        enabled || rc-update add "$service" "$runlevel" || exit 1
+        if [ "$now" = yes ] && ! started; then rc-service "$service" start; fi ;;
+    disable)
+        if installed && [ "$now" = yes ] && started; then rc-service "$service" stop || exit 1; fi
+        if enabled; then rc-update del "$service" "$runlevel"; fi ;;
+    *)
+        refuse "command $verb is not supported" ;;
+esac

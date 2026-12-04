@@ -1,0 +1,239 @@
+#!/bin/bash
+# install-eac-boot: put the files that fetch-cachyos-eac unpacked into place and
+# create a separate boot entry for them.
+#
+#   ./install-eac-boot --dry-run     show every step, change nothing (no sudo needed)
+#   sudo ./install-eac-boot          do it
+#
+# What it changes:
+#   /usr/lib/modules/<kernel>-cachyos-eac      the EAC kernel's modules (new folder)
+#   /boot/initramfs-<kernel>-cachyos-eac.img   initramfs built by dracut
+#   <ESP>/EFI/cachyos-eac/                     signed boot manager, kernel, initramfs
+#   <ESP>/loader/                              one boot entry (and loader.conf if missing)
+#   one new firmware boot entry, NOT added to the boot order
+#   /usr/share/cachyos-eac/, /var/lib/sbctl/keys/custom/db/   the CA certificate
+#   /var/lib/eac-gentoo/state                  what was installed
+# What it never touches: GRUB, your Gentoo kernels, the boot order, Secure Boot keys.
+#
+# Run it again after every new fetch-cachyos-eac; it replaces the previous EAC kernel.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Kernel options Easy Anti-Cheat checks for, as listed by CachyOS for its EAC kernel.
+EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
+ESP=${EAC_ESP:-/boot/efi}
+LABEL=${EAC_LABEL:-Gentoo EAC}
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+MIN_FREE_KB=400000
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+staging=${EAC_STAGING:-$here/staging}
+
+die()  { echo "Error: $*" >&2; exit 1; }
+say()  { echo; echo "==> $*"; }
+note() { echo "    $*"; }
+
+dry=0
+case "${1:-}" in
+    --dry-run) dry=1 ;;
+    "") ;;
+    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+run() {
+    echo "    + $*"
+    if [ "$dry" -eq 0 ]; then "$@"; fi
+}
+
+if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+    die "Run this with sudo, or with --dry-run to see what it would do."
+fi
+for tool in findmnt lsblk df modinfo depmod dracut efibootmgr openssl install cmp; do
+    command -v "$tool" >/dev/null || die "$tool is not installed."
+done
+
+# ---------------------------------------------------------------- what we have
+say "Checking the unpacked files"
+[ -f "$staging/EAC-STAGING-INFO" ] || die "$staging is not ready. Run ./fetch-cachyos-eac first."
+mapfile -t releases < <(find "$staging/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+[ "${#releases[@]}" -eq 1 ] || die "Expected one kernel in $staging, found: ${releases[*]:-none}"
+krel=${releases[0]}
+[[ "$krel" =~ ^[0-9][A-Za-z0-9._-]*-cachyos-eac$ ]] || die "Unexpected kernel name: $krel"
+moddir=$staging/usr/lib/modules/$krel
+vmlinuz=$moddir/vmlinuz
+sdboot=$staging/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed
+ca=$staging/usr/share/cachyos-eac/cachyos-eac-ca.crt
+ca_der=$staging/usr/share/cachyos-eac/cachyos-eac-ca.der
+ca_sbctl=$staging/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+nvidia_ko=$moddir/extramodules/nvidia.ko.zst
+for needed in "$vmlinuz" "$sdboot" "$ca" "$ca_der" "$ca_sbctl"; do
+    [ -f "$needed" ] || die "Missing: $needed"
+done
+note "Kernel: $krel"
+
+nvidia_module=""
+nvidia_gentoo=$(find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null \
+                | sed -E 's/^nvidia-drivers-//; s/-r[0-9]+$//' | head -1)
+if [ -f "$nvidia_ko" ]; then
+    [ -n "$nvidia_gentoo" ] || die "The downloaded files contain NVIDIA modules, but x11-drivers/nvidia-drivers is not installed."
+    nvidia_module=$(modinfo -F version "$nvidia_ko")
+    [ "$nvidia_module" = "$nvidia_gentoo" ] \
+        || die "The NVIDIA modules are built for $nvidia_module but Gentoo has driver $nvidia_gentoo. They must be identical."
+    note "NVIDIA: modules and Gentoo's driver are both $nvidia_module"
+elif [ -n "$nvidia_gentoo" ]; then
+    die "Gentoo has the NVIDIA driver installed, but the downloaded files contain no NVIDIA modules. Run ./fetch-cachyos-eac again without EAC_NVIDIA=no."
+else
+    # This path has not been run on real hardware yet.
+    note "NVIDIA: not used on this system, so no NVIDIA modules are installed"
+fi
+
+# Exactly one signature, and it has to come from CachyOS. A second signature
+# (for example from sbctl) makes Easy Anti-Cheat reject the file.
+check_signed() {
+    local signatures
+    sbverify --cert "$ca" "$1" >/dev/null 2>&1 || die "$1 is not signed by the CachyOS EAC CA."
+    signatures=$(sbverify --list "$1" 2>/dev/null | grep -c '^signature' || true)
+    [ "$signatures" -eq 1 ] || die "$1 carries $signatures signatures; it must carry exactly one."
+}
+if command -v sbverify >/dev/null; then
+    check_signed "$vmlinuz"
+    check_signed "$sdboot"
+    note "Kernel and boot manager: signed by the CachyOS EAC CA, one signature each"
+    have_sbverify=1
+elif [ "$dry" -eq 1 ]; then
+    note "sbverify is not installed (app-crypt/sbsigntools): the real run stops here until it is."
+    have_sbverify=0
+else
+    die "sbverify is not installed. Install app-crypt/sbsigntools first; the signatures must be checked."
+fi
+
+# ---------------------------------------------------------- where it will go
+say "Checking the EFI system partition"
+[ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" = "$ESP" ] || die "$ESP is not a mount point."
+[ "$(findmnt -no FSTYPE "$ESP")" = vfat ] || die "$ESP is not a FAT file system."
+esp_dev=$(findmnt -no SOURCE "$ESP")
+disk=/dev/$(lsblk -no PKNAME "$esp_dev")
+part=$(cat "/sys/class/block/$(basename "$esp_dev")/partition")
+free_kb=$(df -Pk "$ESP" | awk 'NR == 2 { print $4 }')
+[ "$free_kb" -ge "$MIN_FREE_KB" ] || die "$ESP has only $((free_kb / 1024)) MB free; $((MIN_FREE_KB / 1024)) MB are needed."
+read_only=0
+if findmnt -no OPTIONS "$ESP" | tr ',' '\n' | grep -qx ro; then read_only=1; fi
+note "$ESP is $esp_dev (disk $disk, partition $part), $((free_kb / 1024)) MB free, mounted $([ $read_only -eq 1 ] && echo read-only || echo read-write)"
+dest=$ESP/EFI/cachyos-eac
+
+# ------------------------------------------------------- kernel command line
+# The options of the running system, without what the boot loader added and
+# without earlier EAC options, followed by the EAC options. Set EAC_CMDLINE_BASE
+# to use other options instead of the running system's.
+base=${EAC_CMDLINE_BASE:-}
+if [ -z "$base" ]; then
+    for opt in $(< /proc/cmdline); do
+        case "$opt" in BOOT_IMAGE=*|initrd=*) continue ;; esac
+        skip=0
+        for req in $EAC_REQ; do
+            if [ "${opt%%=*}" = "${req%%=*}" ]; then skip=1; fi
+        done
+        if [ "$skip" -eq 0 ]; then base+="$opt "; fi
+    done
+fi
+base=${base% }
+[[ " $base " == *" root="* ]] || die "No root= option found for the boot entry."
+options="$base $EAC_REQ"
+entry_text=$(printf 'title   Gentoo (EAC, CachyOS kernel %s)\nlinux   /EFI/cachyos-eac/vmlinuz\ninitrd  /EFI/cachyos-eac/initrd\noptions %s\n' \
+             "${krel%-cachyos-eac}" "$options")
+say "The boot entry will be"
+printf '%s\n' "$entry_text" | sed 's/^/    /'
+
+# ------------------------------------------------------------------- install
+remounted=0
+cleanup() {
+    if [ "$remounted" -eq 1 ]; then
+        mount -o remount,ro "$ESP" || echo "Warning: could not put $ESP back to read-only." >&2
+    fi
+}
+trap cleanup EXIT
+
+say "Installing the kernel modules"
+target=/usr/lib/modules/$krel
+run rm -rf -- "$target.new"
+run cp -dR --preserve=mode,timestamps -- "$moddir" "$target.new"
+run chown -R root:root -- "$target.new"
+if [ -d "$target" ]; then
+    run rm -rf -- "$target.old"
+    run mv -- "$target" "$target.old"
+fi
+run mv -- "$target.new" "$target"
+run rm -rf -- "$target.old"
+run depmod "$krel"
+
+say "Building the initramfs with dracut"
+initramfs=/boot/initramfs-$krel.img
+run dracut --force --kver "$krel" "$initramfs"
+
+say "Copying the boot files to $dest"
+if [ "$read_only" -eq 1 ]; then
+    run mount -o remount,rw "$ESP"
+    if [ "$dry" -eq 0 ]; then remounted=1; fi
+fi
+run install -d "$dest" "$ESP/loader/entries"
+run install -m 0644 "$vmlinuz" "$dest/vmlinuz"
+run install -m 0644 "$sdboot" "$dest/systemd-bootx64.efi"
+run install -m 0644 "$initramfs" "$dest/initrd"
+echo "    + write $ESP/loader/entries/gentoo-eac.conf"
+if [ "$dry" -eq 0 ]; then
+    printf '%s\n' "$entry_text" > "$ESP/loader/entries/gentoo-eac.conf"
+fi
+if [ ! -e "$ESP/loader/loader.conf" ]; then
+    echo "    + write $ESP/loader/loader.conf (default gentoo-eac.conf, timeout 3)"
+    if [ "$dry" -eq 0 ]; then
+        printf 'default gentoo-eac.conf\ntimeout 3\neditor no\n' > "$ESP/loader/loader.conf"
+    fi
+else
+    note "$ESP/loader/loader.conf exists and is left as it is"
+fi
+
+if [ "$dry" -eq 0 ]; then
+    cmp -s "$vmlinuz" "$dest/vmlinuz" || die "The kernel on $ESP differs from the downloaded one."
+    cmp -s "$sdboot" "$dest/systemd-bootx64.efi" || die "The boot manager on $ESP differs from the downloaded one."
+    cmp -s "$initramfs" "$dest/initrd" || die "The initramfs on $ESP differs from $initramfs."
+    check_signed "$dest/vmlinuz"
+    check_signed "$dest/systemd-bootx64.efi"
+    note "Copies on $ESP are identical to the downloads and still signed by CachyOS"
+fi
+
+say "Firmware boot entry"
+existing=$(efibootmgr 2>/dev/null | grep -i -F "$LOADER" | grep -o -E '^Boot[0-9A-Fa-f]{4}' | head -1 || true)
+if [ -n "$existing" ]; then
+    note "$existing already points to the EAC boot manager"
+else
+    # --create-only: the entry exists but is not put into the boot order, so GRUB stays first.
+    run efibootmgr --quiet --create-only --disk "$disk" --part "$part" --label "$LABEL" --loader "$LOADER"
+fi
+
+say "Storing the certificate for the key enrolment and for eac-check"
+run install -D -m 0644 "$ca" /usr/share/cachyos-eac/cachyos-eac-ca.crt
+run install -D -m 0644 "$ca_der" /usr/share/cachyos-eac/cachyos-eac-ca.der
+run install -D -m 0644 "$ca_sbctl" /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+
+echo "    + write /var/lib/eac-gentoo/state"
+if [ "$dry" -eq 0 ]; then
+    install -d /var/lib/eac-gentoo
+    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\n' \
+        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" > /var/lib/eac-gentoo/state
+fi
+
+older=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -name '*-cachyos-eac' ! -name "$krel" -printf '%p ' 2>/dev/null || true)
+if [ -n "$older" ]; then
+    say "Older EAC kernels are still on disk"
+    note "They are no longer bootable from the EAC entry. Remove them when you like:"
+    note "sudo rm -rf $older"
+fi
+
+if [ "$dry" -eq 1 ]; then
+    say "Dry run finished. Nothing was changed."
+    if [ "$have_sbverify" -eq 0 ]; then note "Install app-crypt/sbsigntools before the real run."; fi
+else
+    number=$(efibootmgr | grep -i -F "$LOADER" | grep -o -E '^Boot[0-9A-Fa-f]{4}' | head -1 || true)
+    say "Done"
+    note "Firmware entry: ${number:-not found} \"$LABEL\". It is not in the boot order, so GRUB still starts by default."
+    note "Start it once with: sudo $here/eac-entry reboot"
+fi

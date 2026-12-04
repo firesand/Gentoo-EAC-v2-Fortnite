@@ -1,0 +1,8 @@
+#!/bin/sh
+# eac-openrc: Epic's Easy Anti-Cheat setup program contains a call to systemd-run.
+# What it uses it for is not known yet, and OpenRC has no equivalent, so this
+# records the call in the system log (tag eac-openrc-systemd-run) and fails.
+# If that line ever shows up, the arguments say what is needed.
+logger -t eac-openrc-systemd-run -- "uid $(id -u) called: systemd-run $*" 2>/dev/null || :
+echo "eac-openrc: systemd-run is not available on this OpenRC system." >&2
+exit 1

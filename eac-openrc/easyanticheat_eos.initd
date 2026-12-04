@@ -1,0 +1,53 @@
+#!/sbin/openrc-run
+# eac-openrc: OpenRC service that starts Epic's Easy Anti-Cheat service on demand.
+# Installed as /etc/init.d/easyanticheat_eos. Settings: /etc/conf.d/easyanticheat_eos.
+
+name="Easy Anti-Cheat socket activation"
+description="Starts Epic's Easy Anti-Cheat service when a game connects (stand-in for systemd socket activation)"
+
+: "${EAC_SOCKET_NAME:=easyanticheat_eos}"
+: "${EAC_SOCKET_TYPE:=seqpacket}"
+: "${EAC_DAEMON:=/usr/local/bin/easyanticheat_eos}"
+: "${EAC_DAEMON_ENV=EAC_MODE_SERVICE=1}"
+: "${EAC_FD_NAME:=easyanticheat_eos.socket}"
+: "${EAC_SERVICE_TYPE:=notify}"
+: "${EAC_NONBLOCKING:=yes}"
+: "${EAC_LIB_DIR:=/usr/local/libexec/eac-openrc/lib}"
+: "${EAC_READY_TIMEOUT:=90}"
+
+supervisor="supervise-daemon"
+command="/usr/local/libexec/eac-openrc/eac-activate"
+command_args="--socket-name ${EAC_SOCKET_NAME} --socket-type ${EAC_SOCKET_TYPE} --daemon ${EAC_DAEMON} --fd-name ${EAC_FD_NAME} --service-type ${EAC_SERVICE_TYPE} --nonblocking ${EAC_NONBLOCKING} --lib-dir ${EAC_LIB_DIR} --ready-timeout ${EAC_READY_TIMEOUT}"
+for _eac_pair in ${EAC_DAEMON_ENV}; do
+    command_args="${command_args} --env ${_eac_pair}"
+done
+unset _eac_pair
+
+output_log="/var/log/easyanticheat_eos.log"
+error_log="/var/log/easyanticheat_eos.log"
+
+# The adapter loops by itself, so a restart here means it crashed.
+respawn_delay=5
+respawn_max=5
+respawn_period=60
+# Give the adapter time to end Epic's service (it allows 30s) before it is killed.
+retry="TERM/40/KILL/5"
+
+extra_commands="check"
+description_check="Print the adapter's settings and compare them with Epic's unit files"
+
+depend() {
+    need localmount
+    after bootmisc modules
+}
+
+start_pre() {
+    if [ ! -x "${EAC_DAEMON}" ]; then
+        ewarn "${EAC_DAEMON} is not installed yet. The socket will listen, but a game that"
+        ewarn "connects gets no service until Epic's installer has been run."
+    fi
+}
+
+check() {
+    ${command} ${command_args} --check
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -I
+"""Stand-in for Epic's service, used only by selftest.py.
+
+It checks that it was started the way systemd would start a socket-activated
+service, reports READY=1, serves one connection and exits.  STUB_MODE changes
+that: exit_early, never_ready or linger.
+"""
+import json
+import os
+import select
+import signal
+import socket
+import sys
+import time
+
+mode = os.environ.get("STUB_MODE", "ok")
+problems = []
+
+open_fds = sorted(int(name) for name in os.listdir("/proc/self/fd"))
+if len([fd for fd in open_fds if fd > 3]) > 1:      # one extra: the listing's own handle
+    problems.append(f"unexpected open file descriptors: {open_fds}")
+if os.environ.get("LISTEN_PID") != str(os.getpid()):
+    problems.append(f"LISTEN_PID={os.environ.get('LISTEN_PID')} but pid is {os.getpid()}")
+if os.environ.get("LISTEN_FDS") != "1":
+    problems.append(f"LISTEN_FDS={os.environ.get('LISTEN_FDS')}")
+if os.environ.get("LISTEN_FDNAMES") != "easyanticheat_eos.socket":
+    problems.append(f"LISTEN_FDNAMES={os.environ.get('LISTEN_FDNAMES')}")
+if os.environ.get("EAC_MODE_SERVICE") != "1":
+    problems.append("EAC_MODE_SERVICE not set")
+if "LD_PRELOAD" in os.environ or "HOME" in os.environ:
+    problems.append("environment was not cleaned")
+
+listener = None
+try:
+    listener = socket.socket(fileno=3)
+    if listener.family != socket.AF_UNIX or listener.type != socket.SOCK_SEQPACKET:
+        problems.append(f"fd 3 is {listener.family!r}/{listener.type!r}")
+    if not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+        problems.append("fd 3 is not a listening socket")
+    expect_nonblocking = os.environ.get("STUB_EXPECT_NONBLOCKING", "yes") == "yes"
+    if os.get_blocking(3) == expect_nonblocking:
+        problems.append(f"fd 3 blocking={os.get_blocking(3)}")
+except OSError as exc:
+    problems.append(f"fd 3 unusable: {exc}")
+
+if mode == "exit_early":
+    sys.exit(3)
+if mode == "never_ready":
+    time.sleep(120)
+    sys.exit(4)
+
+notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+notify.sendto(b"STATUS=stub starting", os.environ["NOTIFY_SOCKET"])
+notify.sendto(b"READY=1\nSTATUS=stub ready", os.environ["NOTIFY_SOCKET"])
+
+if listener is None or not select.select([listener], [], [], 5)[0]:
+    sys.exit(5)
+listener.setblocking(True)
+conn, _ = listener.accept()
+request = conn.recv(100)
+conn.send(json.dumps({"pid": os.getpid(), "request": request.decode(), "problems": problems}).encode())
+
+if mode == "linger":
+    def on_term(*_):
+        mark = os.environ.get("STUB_MARK")
+        if mark:
+            with open(mark, "w") as handle:
+                handle.write("got SIGTERM")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+    while True:
+        time.sleep(1)
+
+conn.close()
+sys.exit(0)

@@ -1,0 +1,12 @@
+# Files downloaded from Epic and CachyOS. They are not ours to redistribute and
+# the scripts fetch them again.
+epic/
+eac-boot/packages/
+eac-boot/staging/
+
+# Personal notes for one machine (disk IDs, backup paths).
+cachyos-eac-dualboot-plan.md
+gentoo-eac-procedure.md
+
+__pycache__/
+*.pyc

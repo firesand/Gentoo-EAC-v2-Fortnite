@@ -1,0 +1,76 @@
+#!/bin/bash
+# eac-entry: find, start or reorder the "Gentoo EAC" firmware boot entry.
+#
+#   ./eac-entry show                     which entry it is, and the boot order
+#   sudo ./eac-entry reboot              start it on the next boot only, then reboot
+#   sudo ./eac-entry add-to-order        put it second in the boot order (GRUB stays first)
+#   sudo ./eac-entry remove-from-order   take it out of the boot order again
+#
+# Add --dry-run as a second word to print the command instead of running it.
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+action=${1:-show}
+dry=0
+if [ "${2:-}" = --dry-run ]; then dry=1; fi
+run() {
+    echo "+ $*"
+    if [ "$dry" -eq 0 ]; then "$@"; fi
+}
+
+command -v efibootmgr >/dev/null || die "efibootmgr is not installed."
+listing=$(efibootmgr) || die "Could not read the firmware boot entries."
+# EAC_ENTRY overrides the search; it exists for testing.
+number=${EAC_ENTRY:-$(printf '%s\n' "$listing" | grep -i -F "$LOADER" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -1 || true)}
+order=$(printf '%s\n' "$listing" | sed -n 's/^BootOrder: //p')
+[ -n "$number" ] || die "There is no Gentoo EAC boot entry yet. Run install-eac-boot first."
+[[ "$number" =~ ^[0-9A-Fa-f]{4}$ ]] || die "Unexpected entry number: $number"
+
+# The boot order without our entry, as a comma-separated list.
+others=$(printf '%s\n' "$order" | tr ',' '\n' | grep -v -i -x "$number" | paste -sd, - || true)
+
+need_root() {
+    if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then die "Run this with sudo."; fi
+}
+
+case "$action" in
+    show)
+        echo "Gentoo EAC is Boot$number"
+        echo "Boot order: ${order:-unknown}"
+        if printf '%s\n' "$order" | tr ',' '\n' | grep -q -i -x "$number"; then
+            echo "It is in the boot order."
+        else
+            echo "It is not in the boot order, so the firmware never starts it by itself."
+        fi
+        ;;
+    reboot)
+        need_root
+        run efibootmgr --quiet --bootnext "$number"
+        echo "The next start, and only that one, uses Gentoo EAC. Rebooting in 5 seconds (Ctrl+C cancels)."
+        if [ "$dry" -eq 0 ]; then
+            sleep 5
+            reboot
+        fi
+        ;;
+    add-to-order)
+        need_root
+        first=${others%%,*}
+        rest=${others#"$first"}
+        rest=${rest#,}
+        [ -n "$first" ] || die "The boot order is empty; not changing it."
+        run efibootmgr --quiet --bootorder "$first,$number${rest:+,$rest}"
+        ;;
+    remove-from-order)
+        need_root
+        [ -n "$others" ] || die "Gentoo EAC is the only entry in the boot order; not removing it."
+        run efibootmgr --quiet --bootorder "$others"
+        ;;
+    *)
+        echo "Usage: $0 {show|reboot|add-to-order|remove-from-order} [--dry-run]" >&2
+        exit 2
+        ;;
+esac

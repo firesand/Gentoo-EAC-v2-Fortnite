@@ -1,0 +1,279 @@
+#!/bin/bash
+# eac-check: read-only report on whether this boot meets what Easy Anti-Cheat
+# Linux v2 is reported to require. It changes nothing.
+#
+#   sudo ./eac-check      full report (the boot-chain checks need root)
+#   ./eac-check           same, with the root-only checks skipped
+#
+# All [ OK ] here means the system looks right. Whether a game starts is still
+# decided by Easy Anti-Cheat and the game.
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
+CA=/usr/share/cachyos-eac/cachyos-eac-ca.crt
+CA_NAME="CachyOS EAC CA"
+ESP=${EAC_ESP:-/boot/efi}
+EFI_GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
+
+fails=0
+skips=0
+ok()      { printf '[ OK ] %s\n' "$*"; }
+fail()    { printf '[FAIL] %s\n' "$*"; fails=$((fails + 1)); }
+skip()    { printf '[SKIP] %s\n' "$*"; skips=$((skips + 1)); }
+hint()    { printf '       %s\n' "$*"; }
+section() { printf '\n%s\n' "$*"; }
+
+root=0
+if [ "$(id -u)" -eq 0 ]; then root=1; fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Value byte of a firmware variable (the first four bytes are attributes).
+efi_byte() {
+    local file=/sys/firmware/efi/efivars/$1-$EFI_GLOBAL
+    [ -r "$file" ] && od -An -tu1 -j4 -N1 "$file" 2>/dev/null | tr -d ' \n'
+}
+common_name() {
+    openssl x509 -inform DER -noout -subject -nameopt multiline 2>/dev/null \
+        | sed -n 's/^ *commonName *= *//p'
+}
+
+# ------------------------------------------------------------------ firmware
+section "Firmware"
+if [ ! -d /sys/firmware/efi ]; then
+    fail "The system was not started in UEFI mode"
+else
+    case "$(efi_byte SecureBoot)" in
+        1) ok "Secure Boot is enabled" ;;
+        0) fail "Secure Boot is disabled" ;;
+        *) fail "The Secure Boot state could not be read" ;;
+    esac
+    case "$(efi_byte SetupMode)" in
+        0) ok "Setup Mode is off (keys are enrolled)" ;;
+        1) fail "The firmware is in Setup Mode (no keys enrolled)" ;;
+        *) fail "The Setup Mode state could not be read" ;;
+    esac
+fi
+if [ "$(cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null)" = 2 ]; then
+    ok "TPM 2.0 found"
+    if [ -e /sys/class/tpm/tpm0/pcr-sha256/0 ]; then
+        ok "The TPM's SHA-256 bank is active"
+    else
+        fail "The TPM's SHA-256 bank is not active; enable it in the firmware settings"
+    fi
+else
+    fail "No TPM 2.0 found"
+fi
+
+# -------------------------------------------------------------------- kernel
+section "Kernel"
+release=$(uname -r)
+if [[ "$release" == *-cachyos-eac ]]; then
+    ok "Running CachyOS's EAC kernel ($release)"
+else
+    fail "Running $release, not the EAC kernel"
+    hint "Start the \"Gentoo EAC\" firmware entry. The checks below describe the kernel that is running now."
+fi
+cmdline=" $(cat /proc/cmdline) "
+missing=""
+for opt in $EAC_REQ; do
+    [[ "$cmdline" == *" $opt "* ]] || missing+=" $opt"
+done
+if [ -z "$missing" ]; then
+    ok "All EAC kernel options are on the command line"
+else
+    fail "Missing from the kernel command line:$missing"
+fi
+if grep -q '\[integrity\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    ok "Lockdown is in integrity mode"
+else
+    fail "Lockdown is not in integrity mode ($(cat /sys/kernel/security/lockdown 2>/dev/null || echo unreadable))"
+fi
+if tr ',' '\n' < /sys/kernel/security/lsm 2>/dev/null | grep -qx bpf; then
+    ok "BPF LSM is active"
+else
+    fail "BPF LSM is not active"
+fi
+if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
+    ok "Module signatures are enforced"
+else
+    fail "Module signatures are not enforced"
+fi
+if [ "$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null)" = 1 ]; then
+    ok "kexec is disabled"
+else
+    fail "kexec is not disabled"
+fi
+if [ -e /sys/kernel/btf/vmlinux ]; then
+    ok "Kernel type information (BTF) is available"
+else
+    fail "Kernel type information (BTF) is missing"
+fi
+
+# --------------------------------------------------------------------- IOMMU
+section "IOMMU"
+if ! ls /sys/kernel/iommu_groups/*/type >/dev/null 2>&1; then
+    fail "The IOMMU is off"
+elif ! grep -qx -e DMA -e DMA-FQ /sys/kernel/iommu_groups/*/type; then
+    fail "The IOMMU is in passthrough mode"
+else
+    bypassed=""
+    for group in /sys/kernel/iommu_groups/*; do
+        if [ "$(cat "$group/type")" = identity ]; then
+            bypassed+=" $(ls "$group/devices" | tr '\n' ' ')"
+        fi
+    done
+    if [ -z "$bypassed" ]; then
+        ok "The IOMMU is on and translating for every device"
+    else
+        fail "These devices bypass the IOMMU:$bypassed"
+    fi
+fi
+
+# -------------------------------------------------------------------- NVIDIA
+section "NVIDIA"
+userspace=$(find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null \
+            | sed -E 's/^nvidia-drivers-//; s/-r[0-9]+$//' | head -1)
+if [ -z "$userspace" ] && [ ! -r /proc/driver/nvidia/version ]; then
+    printf '[ -- ] No NVIDIA driver is installed on this system; nothing to check\n'
+elif [ -r /proc/driver/nvidia/version ]; then
+    module=$(awk '/NVRM version/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) { print $i; exit } }' /proc/driver/nvidia/version)
+    if [ -n "$module" ] && [ "$module" = "$userspace" ]; then
+        ok "NVIDIA module and Gentoo's driver are both $module"
+    else
+        fail "NVIDIA module is ${module:-unknown} but Gentoo's driver is ${userspace:-not installed}"
+    fi
+else
+    fail "The NVIDIA module is not loaded"
+    hint "In the EAC boot only modules signed with that kernel load. Check: dmesg | grep -i -E 'nvidia|module verification'"
+fi
+
+# ---------------------------------------------------------------- boot chain
+section "Boot chain"
+have_ca=0
+if openssl x509 -in "$CA" -outform DER -out "$tmp/ca.der" 2>/dev/null; then
+    have_ca=1
+else
+    fail "$CA is missing (install-eac-boot puts it there)"
+fi
+
+signed_by_cachyos() {
+    local file=$1 what=$2 count
+    if [ ! -f "$file" ]; then
+        fail "$what is missing ($file)"
+    elif ! sbverify --cert "$CA" "$file" >/dev/null 2>&1; then
+        fail "$what is not signed by CachyOS ($file)"
+    else
+        count=$(sbverify --list "$file" 2>/dev/null | grep -c '^signature')
+        if [ "$count" -eq 1 ]; then
+            ok "$what is signed by CachyOS"
+        else
+            fail "$what carries $count signatures; Easy Anti-Cheat accepts exactly one"
+            hint "Something re-signed it (sbctl?). Run install-eac-boot again to restore the original."
+        fi
+    fi
+}
+if [ "$have_ca" -eq 0 ]; then
+    :
+elif [ "$root" -eq 0 ]; then
+    skip "Signatures of the boot files (needs sudo)"
+elif ! command -v sbverify >/dev/null; then
+    skip "Signatures of the boot files (install app-crypt/sbsigntools)"
+else
+    signed_by_cachyos "$ESP/EFI/cachyos-eac/systemd-bootx64.efi" "The boot manager"
+    signed_by_cachyos "$ESP/EFI/cachyos-eac/vmlinuz" "The kernel"
+fi
+
+if [ "$have_ca" -eq 0 ]; then
+    :
+elif [ "$root" -eq 0 ]; then
+    skip "Whether the $CA_NAME is enrolled in the firmware (needs sudo)"
+elif ! command -v sbctl >/dev/null; then
+    skip "Whether the $CA_NAME is enrolled in the firmware (install app-crypt/sbctl)"
+else
+    found=0
+    if sbctl --disable-landlock --quiet export-enrolled-keys --dir "$tmp/keys" >/dev/null 2>&1; then
+        for der in "$tmp"/keys/DB/*.der "$tmp"/keys/db/*.der; do
+            [ -f "$der" ] || continue
+            if cmp -s "$der" "$tmp/ca.der"; then found=1; fi
+        done
+    elif sbctl list-enrolled-keys 2>/dev/null | grep -qF "$CA_NAME"; then
+        found=1
+    fi
+    if [ "$found" -eq 1 ]; then
+        ok "The $CA_NAME is enrolled in the firmware"
+    else
+        fail "The $CA_NAME is not enrolled in the firmware"
+    fi
+fi
+
+# Which certificates the firmware used to verify this boot. The firmware records
+# each one in the TPM event log as an EV_EFI_VARIABLE_AUTHORITY event whose data
+# is a 16-byte owner ID followed by the certificate.
+if [ "$have_ca" -eq 0 ]; then
+    :
+elif [ "$root" -eq 0 ]; then
+    skip "Which certificate verified this boot (needs sudo)"
+elif ! command -v tpm2_eventlog >/dev/null; then
+    skip "Which certificate verified this boot (install app-crypt/tpm2-tools)"
+else
+    tpm2_eventlog /sys/kernel/security/tpm0/binary_bios_measurements > "$tmp/eventlog" 2>/dev/null
+    if [ ! -s "$tmp/eventlog" ]; then
+        fail "The TPM event log could not be read"
+    else
+        verified=0
+        others=()
+        while read -r hex; do
+            [ "${#hex}" -gt 32 ] || continue
+            printf '%s' "${hex:32}" | tr 'a-f' 'A-F' | basenc --base16 -d > "$tmp/authority.der" 2>/dev/null
+            if cmp -s "$tmp/authority.der" "$tmp/ca.der"; then
+                verified=1
+            else
+                name=$(common_name < "$tmp/authority.der")
+                others+=("${name:-an entry without a name}")
+            fi
+        done < <(awk '
+            /EventNum:/                             { in_authority = 0 }
+            /EventType:.*EV_EFI_VARIABLE_AUTHORITY/ { in_authority = 1 }
+            in_authority && /VariableData:/         { gsub(/"/, "", $2); print $2; in_authority = 0 }
+        ' "$tmp/eventlog")
+        if [ "$verified" -eq 1 ]; then
+            ok "This boot was verified by the $CA_NAME"
+        elif [ "${#others[@]}" -eq 0 ]; then
+            fail "The firmware recorded no certificate for this boot (Secure Boot off, or files not verified)"
+        else
+            fail "This boot was not verified by the $CA_NAME"
+        fi
+        for name in "${others[@]}"; do
+            case "$name" in
+                Microsoft*) ;;
+                *) printf '[NOTE] This boot was also verified by: %s\n' "$name" ;;
+            esac
+        done
+    fi
+fi
+
+# ------------------------------------------------------------------- service
+section "Easy Anti-Cheat service"
+if [ -x /usr/local/bin/easyanticheat_eos ]; then
+    ok "Epic's service program is installed"
+else
+    fail "Epic's service program is not installed (/usr/local/bin/easyanticheat_eos)"
+fi
+if grep -qF '@easyanticheat_eos' /proc/net/unix 2>/dev/null; then
+    ok "The Easy Anti-Cheat socket @easyanticheat_eos is listening"
+else
+    fail "Nothing is listening on @easyanticheat_eos"
+    hint "On OpenRC: sudo rc-service easyanticheat_eos start"
+fi
+
+echo
+if [ "$fails" -eq 0 ] && [ "$skips" -eq 0 ]; then
+    echo "All checks passed."
+elif [ "$fails" -eq 0 ]; then
+    echo "No failures, but $skips check(s) were skipped. Run it with sudo for the full report."
+else
+    echo "$fails check(s) failed, $skips skipped."
+fi
+[ "$fails" -eq 0 ]

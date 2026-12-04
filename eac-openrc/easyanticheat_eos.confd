@@ -1,0 +1,37 @@
+# /etc/conf.d/easyanticheat_eos
+# Settings for the eac-openrc adapter. Every value below is the default.
+#
+# The defaults match the unit files embedded in Epic's setup program (version
+# 0.1.7, read on 2026-12-04). After Epic's installer has run, check them with:
+#     rc-service easyanticheat_eos check
+# It compares them with the unit files the installer actually wrote.
+# Values must not contain spaces.
+
+# Abstract socket the game connects to, without the leading "@".
+#EAC_SOCKET_NAME="easyanticheat_eos"
+
+# seqpacket or stream.
+#EAC_SOCKET_TYPE="seqpacket"
+
+# Epic's service program, as placed by Epic's installer.
+#EAC_DAEMON="/usr/local/bin/easyanticheat_eos"
+
+# Environment for the service, as KEY=VALUE separated by spaces.
+#EAC_DAEMON_ENV="EAC_MODE_SERVICE=1"
+
+# Name under which the socket is handed over (LISTEN_FDNAMES).
+#EAC_FD_NAME="easyanticheat_eos.socket"
+
+# notify: wait until the service reports READY=1. simple: do not wait.
+#EAC_SERVICE_TYPE="notify"
+
+# yes: the socket is handed over in non-blocking mode.
+#EAC_NONBLOCKING="yes"
+
+# Folder with a private libsystemd.so.0 for the service. Used only if it holds
+# one and both the folder and the library are owned by root and not writable by
+# anyone else.
+#EAC_LIB_DIR="/usr/local/libexec/eac-openrc/lib"
+
+# Seconds to wait for READY=1 before the start counts as failed.
+#EAC_READY_TIMEOUT="90"
