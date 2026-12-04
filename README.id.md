@@ -1,0 +1,321 @@
+# Gentoo EAC v2 (Fortnite)
+
+[English](README.md) | **Bahasa Indonesia**
+
+Tutorial Gentoo untuk menjalankan Fortnite dengan cara yang, untuk saat ini, memenuhi persyaratan Easy Anti-Cheat Linux v2 (EAC v2), termasuk pada OpenRC dan dengan kartu grafis NVIDIA.
+
+Panduan ini beserta skripnya menambahkan satu entri *boot* kedua pada instalasi Gentoo yang sudah ada. Entri tersebut menjalankan sistem Gentoo yang sama dengan pengelola *boot*, kernel, dan modul NVIDIA bertanda tangan yang diterbitkan CachyOS untuk Easy Anti-Cheat Linux v2. *Boot* Gentoo yang biasa, kernel, dan pemuat *boot* (*boot loader*) Anda tidak diubah. Pada OpenRC, sebuah adaptor kecil juga menjalankan layanan *anti-cheat* milik Epic, yang semestinya bergantung pada systemd.
+
+Tidak ada yang dipalsukan atau diakali. Gim melihat rantai *boot* asli yang ditandatangani CachyOS, dengan Secure Boot, mode *lockdown* kernel, kewajiban tanda tangan modul, dan IOMMU yang aktif, serta berkomunikasi dengan layanan asli Epic yang tidak dimodifikasi.
+
+> **Status.** Diuji pada satu komputer pada 4 Desember 2026 (perinciannya ada pada bagian "Yang Telah Diuji"). Fortnite berhasil dipasang, dimulai, dan berjalan. Hal lain belum diuji, dan Epic tidak mencantumkan Gentoo sebagai distribusi yang didukung. Frasa "untuk saat ini" bermakna harfiah: susunan ini memenuhi persyaratan EAC v2 pada tanggal tersebut, dan Epic dapat mengubah persyaratan itu kapan saja. Risiko penggunaan ditanggung sendiri.
+>
+> Skrip dan panduan ini ditulis dengan bantuan model kecerdasan buatan (Claude) dan diuji oleh penulisnya. Bacalah skrip-skrip tersebut sebelum menjalankannya; tiga di antaranya dijalankan sebagai *root*.
+
+Pesan yang ditampilkan skrip dan berkas `eac-openrc/README.md` hanya tersedia dalam bahasa Inggris.
+
+## Cara Kerja
+
+EAC v2 memeriksa seluruh rantai *boot*: *firmware* (perangkat tegar) harus mengaktifkan Secure Boot dan memiliki TPM 2.0, sedangkan pengelola *boot*, kernel, dan setiap modul kernel harus ditandatangani dengan kunci yang diakui Epic. Kernel yang Anda bangun sendiri tidak dapat memenuhi syarat itu, bagaimanapun cara Anda menandatanganinya.
+
+CachyOS menerbitkan kernel, modul NVIDIA, dan systemd-boot yang ditandatangani untuk keperluan ini, dan [panduan penyiapan Epic](https://www.easy.ac/support/articles#linux-setup) merujuk ke petunjuk CachyOS. Panduan ini hanya meminjam bagian-bagian bertanda tangan tersebut:
+
+```
+firmware (Secure Boot, TPM)
+  └─ entri boot "Gentoo EAC"
+       └─ systemd-boot, ditandatangani CachyOS
+            └─ kernel linux-cachyos-eac, ditandatangani CachyOS
+                 ├─ modul NVIDIA, ditandatangani dengan kunci kernel tersebut (jika Anda memakai NVIDIA)
+                 └─ sistem Gentoo Anda, tanpa perubahan
+```
+
+Initramfs dibuat secara lokal dengan dracut; initramfs bukan bagian dari rantai bertanda tangan.
+
+## Persyaratan
+
+- Gentoo x86-64 dengan glibc yang dijalankan dalam mode UEFI.
+- TPM 2.0 dan IOMMU (Intel VT-d atau AMD-Vi) yang diaktifkan pada *firmware*.
+- *Firmware* yang memungkinkan penghapusan kunci Secure Boot ("Setup Mode").
+- `sys-kernel/dracut` dan `sys-boot/efibootmgr`.
+- Partisi sistem EFI dengan ruang kosong 400 MB. Skrip mengandaikan partisi itu dikaitkan (*mount*) di `/boot/efi`; jika tidak, tambahkan `EAC_ESP=/lokasi/Anda` di depan perintah.
+- Kartu grafis:
+  - **AMD atau Intel:** tidak memerlukan tambahan apa pun. Jalur ini pada skrip belum pernah dijalankan pada perangkat keras nyata.
+  - **NVIDIA, seri GTX 16 / RTX 20 atau yang lebih baru:** `x11-drivers/nvidia-drivers` harus sama persis dengan versi yang dipakai CachyOS untuk membangun modulnya. Skrip pengunduh menampilkan kedua versi tersebut.
+  - **Kartu NVIDIA yang lebih lama**, yang memerlukan pengandar (*driver*) seri 580, tidak ditangani oleh skrip.
+- Sistem init:
+  - **OpenRC dengan elogind:** gunakan adaptor di `eac-openrc/`.
+  - **systemd:** adaptor tidak diperlukan. Hal ini belum diuji.
+
+Hanya susunan berikut yang pernah dijalankan: GRUB sebagai pemuat *boot* utama, dracut, OpenRC dengan elogind, dan papan induk ASUS. Jika systemd-boot sudah menjadi pengelola *boot* utama Anda, folder `loader/` pada partisi EFI dipakai bersama dengan entri yang dibuat di sini, dan skrip tidak menangani keadaan itu.
+
+## Sebelum Memulai
+
+- **Enkripsi diska dan Windows.** Penggantian kunci Secure Boot mengubah hasil pengukuran TPM. BitLocker akan meminta kunci pemulihan, dan volume LUKS yang terikat pada TPM akan meminta frasa sandi. Siapkan keduanya.
+- **Daftar pencabutan dikosongkan.** Penghapusan kunci juga menghapus daftar berkas *boot* yang dicabut (`dbx`) pada *firmware*, dan langkah-langkah ini tidak memulihkannya.
+- **Gentoo biasa tidak dapat dijalankan selama Secure Boot aktif**, kecuali jika pemuat *boot* dan kernel Anda sendiri ditandatangani dengan kunci Anda sendiri. Nonaktifkan Secure Boot untuk Gentoo biasa, atau tanda tangani keduanya (lihat artikel "Secure Boot" di Wiki Gentoo).
+- ***Boot* Fortnite bersifat terkunci.** Hanya modul yang ditandatangani dengan kunci kernel tersebut yang dimuat, sehingga modul yang Anda bangun melalui Portage untuk kernel Anda sendiri tidak tersedia di sana (xpadneo, VirtualBox, v4l2loopback, dan sebagainya). Hibernasi dan perkakas yang menulis ke register perangkat keras tingkat rendah juga tidak berfungsi.
+- **Versi pengandar NVIDIA dikunci** pada versi yang dipakai CachyOS, juga pada *boot* biasa Anda.
+
+## Mengambil Berkas
+
+```bash
+git clone https://github.com/firesand/Gentoo-EAC-v2-Fortnite.git
+```
+
+```bash
+cd Gentoo-EAC-v2-Fortnite
+```
+
+## Langkah 1: Layanan *Anti-Cheat* Epic
+
+Semua perintah dijalankan dari folder yang berisi berkas README ini.
+
+Pada **OpenRC**, pasang adaptor terlebih dahulu. Adaptor menyalin beberapa berkas dan menautkan pustaka elogind dengan nama yang diminta program Epic; adaptor tidak menjalankan apa pun.
+
+```bash
+sudo ./eac-openrc/install.sh
+```
+
+Unduh program penyiapan Epic. Tautannya sama dengan yang tercantum pada panduan penyiapan Epic ("EAC Linux service").
+
+```bash
+mkdir -p epic && curl -fL -o epic/easyanticheat_eos_setup https://modules-cdn.eac-prod.on.epicgames.com/service/linux_x64/easyanticheat_eos_setup
+```
+
+```bash
+chmod +x epic/easyanticheat_eos_setup
+```
+
+Jalankan adaptor, lalu jalankan program penyiapan Epic. Dua pengaturan di depan perintah hanya berlaku untuk perintah itu: lokasi pengganti `systemctl` dan lokasi pustaka. Jalankan program melalui `sudo` dari akun Anda sendiri, sebab dengan cara itulah program mengetahui pengguna mana yang harus diberi izin.
+
+```bash
+sudo rc-update add easyanticheat_eos default
+```
+
+```bash
+sudo rc-service easyanticheat_eos start
+```
+
+```bash
+sudo env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup install standalone
+```
+
+Program semestinya berakhir dengan pesan "Easy Anti-Cheat is now installed" dan "Authorized user". Selanjutnya, tanyakan kepada program Epic, sebagai pengguna biasa, apakah semuanya sudah siap:
+
+```bash
+env PATH=/usr/local/libexec/eac-openrc/bin:$PATH LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup verify-installation standalone; echo "exit code: $?"
+```
+
+```bash
+sudo tail -n 12 /var/log/easyanticheat_eos.log
+```
+
+Hasil yang diharapkan adalah `exit code: 0`, dan pada log tertulis "a client connected", "service reported ready", serta "service ended".
+
+Pada **systemd**, lewati adaptor dan jalankan langsung `sudo ./epic/easyanticheat_eos_setup install standalone`.
+
+## Langkah 2: Perkakas
+
+Pasang perkakas untuk langkah-langkah berikutnya. Pada sistem stabil, paket-paket ini perlu diberi kata kunci (*keyword*) terlebih dahulu.
+
+```bash
+printf '%s\n' 'app-crypt/sbctl ~amd64' 'app-crypt/sbsigntools ~amd64' 'app-crypt/tpm2-tools ~amd64' | sudo tee /etc/portage/package.accept_keywords/eac
+```
+
+```bash
+sudo emerge --ask app-crypt/sbctl app-crypt/sbsigntools app-crypt/tpm2-tools sys-boot/efibootmgr sys-kernel/dracut
+```
+
+## Langkah 3: Mengunduh dan Memeriksa Berkas CachyOS
+
+Skrip ini dijalankan sebagai pengguna biasa dan hanya menulis ke dalam `eac-boot/`. Ukuran unduhannya sekitar 160 MB.
+
+```bash
+./eac-boot/fetch-cachyos-eac
+```
+
+Skrip memeriksa setiap berkas terhadap indeks paket CachyOS, memeriksa sertifikat terhadap sidik jari yang diterbitkan pada [sumber paket CachyOS](https://github.com/CachyOS/CachyOS-PKGBUILDS/tree/master/eac/cachyos-eac-signing-key), dan memeriksa tanda tangan Secure Boot pada kernel dan pengelola *boot*.
+
+**Khusus NVIDIA.** Jika dua versi NVIDIA yang ditampilkan berbeda, pasang terlebih dahulu versi yang sama persis dengan versi modul sebelum melanjutkan. Setelah itu, cegah Portage memperbarui pengandar melewati versi tersebut (ganti nomor versi dengan yang ditampilkan):
+
+```bash
+echo '>x11-drivers/nvidia-drivers-620.85.02' | sudo tee /etc/portage/package.mask/eac-nvidia
+```
+
+## Langkah 4: Memasang Berkas *Boot*
+
+Periksa terlebih dahulu. Perintah berikut tidak mengubah apa pun dan menampilkan setiap langkah, termasuk entri *boot* yang akan ditulis.
+
+```bash
+./eac-boot/install-eac-boot --dry-run
+```
+
+Kemudian, jalankan pemasangannya.
+
+```bash
+sudo ./eac-boot/install-eac-boot
+```
+
+Skrip menyalin modul kernel EAC ke `/usr/lib/modules/`, membuat initramfs dengan dracut, menyalin pengelola *boot*, kernel, dan initramfs ke `EFI/cachyos-eac/` pada partisi EFI, serta membuat entri *firmware* bernama **Gentoo EAC** yang tidak dimasukkan ke dalam urutan *boot*. Opsi kernel pada entri itu adalah opsi Anda saat ini ditambah opsi yang diperiksa EAC. Skrip tidak mengubah pemuat *boot*, kernel, ataupun kunci apa pun milik Anda.
+
+## Langkah 5: Penyalaan Pertama, Secure Boot Masih Nonaktif
+
+Jalankan entri baru itu satu kali. Perintah berikut mengaturnya hanya untuk penyalaan berikutnya, lalu memulai ulang komputer.
+
+```bash
+sudo ./eac-boot/eac-entry reboot
+```
+
+Masuklah ke sistem dan jalankan pemeriksaan:
+
+```bash
+sudo ./eac-boot/eac-check
+```
+
+Semua butir di bawah Kernel, IOMMU, NVIDIA, dan Easy Anti-Cheat service semestinya berstatus `[ OK ]`. Kegagalan mengenai Secure Boot dan sertifikat memang wajar pada tahap ini. Jika sistem tidak menyala dengan benar, tekan tombol *reset*: Gentoo biasa akan berjalan seperti sebelumnya.
+
+Masukkan entri tersebut ke dalam urutan *boot* di belakang entri biasa Anda agar menu *boot* pada *firmware* menampilkannya. Hal ini diperlukan setelah Secure Boot diaktifkan.
+
+```bash
+sudo ./eac-boot/eac-entry add-to-order
+```
+
+## Langkah 6: Kunci Secure Boot
+
+Langkah ini mengganti kunci bawaan pabrik dengan tiga kelompok kunci: kunci Anda sendiri, kunci Microsoft, dan sertifikat CachyOS EAC.
+
+1. Pada penyiapan *firmware*, hapus kunci Secure Boot agar *firmware* memasuki Setup Mode, dan biarkan Secure Boot nonaktif. Pada papan induk ASUS yang diuji: **Boot → Secure Boot → Secure Boot Mode: Custom → Key Management → hapus semua variabel Secure Boot**, dengan **OS Type** tetap pada **Other OS**.
+
+2. Setelah kembali ke Linux, pastikan tertulis `Setup Mode: Enabled`:
+
+   ```bash
+   sudo sbctl status
+   ```
+
+3. Buat kunci Anda dan daftarkan ketiga kelompok kunci. Bentuk perintah ini berlaku untuk papan induk ASUS dan Gigabyte; untuk papan induk lain, panduan CachyOS menganjurkan satu opsi tambahan, lihat [langkah pendaftaran kuncinya](https://wiki.cachyos.org/configuration/easy_anti_cheat/).
+
+   ```bash
+   sudo sbctl create-keys
+   ```
+
+   ```bash
+   sudo sbctl enroll-keys --microsoft --custom
+   ```
+
+4. Pastikan `db` memuat `CachyOS EAC CA`, lalu cadangkan `/var/lib/sbctl` ke tempat yang aman.
+
+   ```bash
+   sudo sbctl list-enrolled-keys
+   ```
+
+5. Aktifkan Secure Boot pada *firmware* (pada papan induk yang diuji: **OS Type → Windows UEFI Mode**), buka menu *boot* pada *firmware*, dan pilih **Gentoo EAC**.
+
+6. Jalankan pemeriksaan sekali lagi:
+
+   ```bash
+   sudo ./eac-boot/eac-check
+   ```
+
+   Pemeriksaan semestinya berakhir dengan "All checks passed", termasuk "This boot was verified by the CachyOS EAC CA".
+
+Jangan pernah menjalankan `sbctl sign` pada berkas di `EFI/cachyos-eac/`. Tanda tangan kedua membuat EAC menolak berkas itu; `install-eac-boot` mengembalikan berkas aslinya.
+
+## Langkah 7: Peluncur dan Gim
+
+Pada *boot* Gentoo EAC, unduh AppImage Epic Games Launcher untuk Linux dari https://launcher.epicgames.com, jadikan berkas itu dapat dieksekusi, lalu jalankan. Pada OpenRC, tambahkan pengaturan pustaka di depan perintah:
+
+```bash
+LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./EpicGamesLauncher-x86_64-*.AppImage
+```
+
+Pasang Fortnite, lalu jalankan. Pada penyalaan pertama, peluncur menawarkan untuk mengunduh *runtime* Proton miliknya.
+
+Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah peluncur benar-benar memerlukannya.
+
+## Berpindah di antara Kedua *Boot*
+
+| Tujuan | Secure Boot pada *firmware* | Selanjutnya |
+|---|---|---|
+| Bermain | Aktif | Pilih **Gentoo EAC** pada menu *boot* *firmware* |
+| Gentoo biasa | Nonaktif, kecuali jika rantai *boot* Anda sendiri sudah ditandatangani | Berjalan dengan sendirinya |
+
+## Menjaga agar Tetap Berfungsi
+
+- **Kernel EAC baru dari CachyOS:** jalankan `./eac-boot/fetch-cachyos-eac`, lalu `sudo ./eac-boot/install-eac-boot`. Kernel EAC sebelumnya digantikan.
+- **CachyOS beralih ke pengandar NVIDIA yang lebih baru:** skrip pengunduh melaporkan ketidakcocokan versi. Ubah isi `package.mask`, pasang versi pengandar yang sama persis di Gentoo, lalu jalankan kedua skrip tersebut.
+- **Epic memperbarui layanannya atau mengubah persyaratannya:** `sudo ./eac-boot/eac-check` menampilkan keadaan komputer. Berkas `eac-openrc/README.md` memuat daftar panggilan `systemctl` yang dikenali adaptor; pembaruan layanan Epic mungkin melakukan panggilan lain, dan panggilan itu tercatat pada log sistem dengan label `eac-openrc-systemctl`.
+
+## Jika Terjadi Masalah
+
+| Yang terlihat | Yang perlu dilakukan |
+|---|---|
+| Penyiapan Epic: "error while loading shared libraries: libsystemd.so.0" | Program dijalankan tanpa `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib` |
+| `verify-installation` berakhir dengan kode 9 dan pesan "The service did not answer" | Adaptor tidak berjalan: `sudo rc-service easyanticheat_eos start` |
+| `verify-installation` berakhir dengan kode 22 | Pengguna Anda belum diberi izin. Jalankan kembali penyiapan Epic melalui `sudo` dari akun Anda sendiri |
+| "Secure Boot Violation" saat menjalankan Gentoo biasa | Wajar jika Secure Boot aktif dan pemuat *boot* tidak ditandatangani. Nonaktifkan Secure Boot |
+| "Secure Boot Violation" saat menjalankan Gentoo EAC | Kunci tidak didaftarkan sesuai dengan petunjuk. Hapus kunci dan ulangi langkah 6 |
+| `eac-check`: modul NVIDIA tidak dimuat | Jalankan `sudo dmesg \| grep -i -E 'nvidia\|module verification'` pada *boot* EAC; pastikan versi pengandar sama |
+| `eac-check`: *boot* "also verified by" kunci Anda sendiri | Ada bagian rantai EAC yang ditandatangani dengan kunci Anda. Jalankan kembali `install-eac-boot` |
+| Gim menyatakan hanya mengenali kunci distribusi yang didukung | Anda tidak berada pada *boot* Gentoo EAC, atau `eac-check` melaporkan kegagalan |
+
+## Menghapus Pemasangan
+
+1. Pada *firmware*, pulihkan kunci Secure Boot bawaan pabrik dan kembalikan pengaturan Secure Boot seperti semula.
+2. Hapus layanan Epic, kemudian adaptornya:
+
+   ```bash
+   sudo env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib /usr/local/bin/easyanticheat_eos uninstall standalone
+   ```
+
+   ```bash
+   sudo ./eac-openrc/uninstall.sh
+   ```
+
+3. Hapus entri *firmware*. Perintah `eac-entry show` menampilkan nomornya; gunakan nomor itu sebagai pengganti `XXXX`.
+
+   ```bash
+   ./eac-boot/eac-entry show
+   ```
+
+   ```bash
+   sudo efibootmgr -b XXXX -B
+   ```
+
+4. Hapus berkas *boot* dan kernel EAC (sesuaikan `/boot/efi` jika partisi EFI Anda berada di lokasi lain, dan hilangkan perintah `mount` jika partisi itu tidak dikaitkan dalam mode baca-saja).
+
+   ```bash
+   sudo mount -o remount,rw /boot/efi && sudo rm -rf /boot/efi/EFI/cachyos-eac /boot/efi/loader/entries/gentoo-eac.conf && sudo mount -o remount,ro /boot/efi
+   ```
+
+   ```bash
+   sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/initramfs-*-cachyos-eac.img /usr/share/cachyos-eac /var/lib/eac-gentoo
+   ```
+
+5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`).
+
+## Yang Telah Diuji
+
+Satu komputer, pada 4 Desember 2026:
+
+- ASUS ROG MAXIMUS Z790 HERO, Intel Core i9-14900K, NVIDIA GeForce RTX 4090.
+- Gentoo dengan OpenRC 0.64.1 dan elogind 255.24, GRUB 2.16 sebagai pemuat *boot* utama, partisi EFI di `/boot/efi`, dracut 112.
+- `linux-cachyos-eac` 7.3.7-2 dengan `linux-cachyos-eac-nvidia-open`, serta `x11-drivers/nvidia-drivers` 620.85.02 di Gentoo.
+- `sbctl` 0.18, layanan *anti-cheat* Epic 0.1.7, dan Epic Games Launcher 0.127.0 yang mengunduh GE-Proton10-34.
+
+Hasil yang teramati pada komputer tersebut: `eac-check` melaporkan semua pemeriksaan lulus dengan Secure Boot aktif; `verify-installation` milik Epic mengembalikan kode keluar 0 melalui adaptor; pemeriksaan kesiapan *anti-cheat* pada peluncur tidak melaporkan kegagalan; Fortnite dapat dimulai dan berjalan, dan sesinya berakhir dengan kode keluar 0.
+
+Belum diuji: kartu grafis AMD atau Intel, Gentoo berbasis systemd, pemuat *boot* atau susunan partisi EFI lain, papan induk dari produsen lain, pembaruan layanan Epic, dan turnamen (yang menurut Epic tidak didukung di Linux). Pemasangan layanan Epic yang diuji menggunakan versi awal pengganti `systemctl`, yang kemudian diperbaiki; pemasangan baru dengan versi terkini belum dijalankan dari awal sampai akhir. Langkah-langkah pada bagian "Menghapus Pemasangan" belum pernah dijalankan sama sekali, termasuk penghapusan oleh program Epic sendiri melalui pengganti tersebut.
+
+## Penghargaan dan Sumber
+
+- Tim CachyOS, atas kernel EAC, systemd-boot bertanda tangan, sertifikat, dan [panduan mereka](https://wiki.cachyos.org/configuration/easy_anti_cheat/). Panduan ini hanya membawa hasil kerja mereka ke Gentoo.
+- [Panduan penyiapan EAC Linux v2 dari Epic](https://www.easy.ac/support/articles#linux-setup) dan [sumber eBPF milik Epic](https://github.com/EpicGames/eac-ebpf).
+- [EACv2-Void-Linux](https://github.com/kawaiiepic/EACv2-Void-Linux), atas gagasan menyediakan aktivasi soket bagi layanan Epic pada sistem init selain systemd. Tidak ada kode yang diambil dari proyek tersebut.
+- [cachy-arch](https://github.com/vylness/cachy-arch), pendekatan yang sama pada Arch Linux, dan pekerjaan untuk NixOS pada [chaotic-cx/nyx](https://github.com/chaotic-cx/nyx/pull/4034).
+- Pengguna r/Gentoo yang pertama kali melaporkan Fortnite berjalan pada Gentoo dengan OpenRC.
+
+## Lisensi
+
+Skrip dan panduan ini dirilis dengan Lisensi MIT; lihat `LICENSE`. Berkas yang diunduh skrip dari Epic dan CachyOS bukan bagian dari proyek ini dan tetap tunduk pada ketentuannya masing-masing.
+
+Proyek ini tidak resmi dan tidak berafiliasi dengan Gentoo, CachyOS, ataupun Epic Games.

@@ -1,5 +1,7 @@
 # Gentoo EAC v2 (Fortnite)
 
+**English** | [Bahasa Indonesia](README.id.md)
+
 A Gentoo tutorial for running Fortnite in a way that complies, for now, with Easy Anti-Cheat Linux v2 (EAC v2), including on OpenRC and with NVIDIA graphics.
 
 This guide and its scripts add a second boot entry to an existing Gentoo installation. That entry starts the same Gentoo system with the signed boot manager, kernel and NVIDIA modules that CachyOS publishes for Easy Anti-Cheat Linux v2 (EAC v2). Your normal Gentoo boot, kernel and boot loader are left as they are. On OpenRC, a small adapter also starts Epic's anti-cheat service, which otherwise depends on systemd.
