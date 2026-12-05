@@ -53,7 +53,7 @@ Hanya susunan berikut yang pernah dijalankan: GRUB sebagai pemuat *boot* utama, 
 - **Enkripsi diska dan Windows.** Penggantian kunci Secure Boot mengubah hasil pengukuran TPM. BitLocker akan meminta kunci pemulihan, dan volume LUKS yang terikat pada TPM akan meminta frasa sandi. Siapkan keduanya.
 - **Daftar pencabutan dikosongkan.** Penghapusan kunci juga menghapus daftar berkas *boot* yang dicabut (`dbx`) pada *firmware*, dan langkah-langkah ini tidak memulihkannya.
 - **Gentoo biasa tidak dapat dijalankan selama Secure Boot aktif**, kecuali jika pemuat *boot* dan kernel Anda sendiri ditandatangani dengan kunci Anda sendiri. Nonaktifkan Secure Boot untuk Gentoo biasa, atau tanda tangani keduanya (lihat artikel "Secure Boot" di Wiki Gentoo).
-- ***Boot* Fortnite bersifat terkunci.** Hanya modul yang ditandatangani dengan kunci kernel tersebut yang dimuat, sehingga modul yang Anda bangun melalui Portage untuk kernel Anda sendiri tidak tersedia di sana (xpadneo, VirtualBox, v4l2loopback, dan sebagainya). Hibernasi dan perkakas yang menulis ke register perangkat keras tingkat rendah juga tidak berfungsi.
+- ***Boot* Fortnite bersifat terkunci.** Hanya modul yang ditandatangani dengan kunci kernel tersebut yang dimuat, sehingga modul yang Anda bangun melalui Portage untuk kernel Anda sendiri tidak tersedia di sana (xpadneo, VirtualBox, v4l2loopback, dan sebagainya). Untuk xpadneo, lihat bagian "Pengendali Xbox dan xpadneo". Hibernasi dan perkakas yang menulis ke register perangkat keras tingkat rendah juga tidak berfungsi.
 - **Versi pengandar NVIDIA dikunci** pada versi yang dipakai CachyOS, juga pada *boot* biasa Anda.
 
 ## Mengambil Berkas
@@ -234,6 +234,32 @@ Pasang Fortnite, lalu jalankan. Pada penyalaan pertama, peluncur menawarkan untu
 
 Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah peluncur benar-benar memerlukannya.
 
+## Pengendali Xbox dan xpadneo
+
+Jika Anda memakai `games-util/xpadneo`, pengendali Xbox yang terhubung melalui Bluetooth tidak berfungsi pada *boot* Gentoo EAC: pengendali tersambung, tetapi tidak memperoleh pengandar. xpadneo tidak dapat dimuat di sana, sedangkan aturan udev miliknya tetap mengambil pengendali dari pengandar bawaan kernel. Hal yang sama terjadi pada *boot* biasa dengan kernel baru yang xpadneo-nya belum dibangun ulang.
+
+Ganti aturan tersebut dengan versi yang ada di `gamepad/`. Isinya sama, dengan satu syarat tambahan: pengendali hanya diserahkan kepada xpadneo jika pengandar itu sudah dimuat.
+
+```bash
+sudo install -m 0644 gamepad/60-xpadneo.rules /etc/udev/rules.d/60-xpadneo.rules
+```
+
+```bash
+sudo udevadm control --reload
+```
+
+Setelah itu, matikan pengendali dan nyalakan kembali.
+
+Sebagai pilihan, biarkan pengandar Xbox bawaan kernel dimuat dengan sendirinya apabila xpadneo tidak tersedia. Tanpa langkah ini, pengendali memakai pengandar generik yang tidak mendukung getaran.
+
+```bash
+sudo install -m 0644 gamepad/zz-xbox-fallback.conf /etc/modprobe.d/zz-xbox-fallback.conf
+```
+
+Pada komputer yang diuji, pengendali Xbox One S (ID 02FD) tetap dipegang pengandar `microsoft` bawaan kernel dan memperoleh perangkat *joystick* setelah aturan diganti. Langkah pilihan di atas hanya diperiksa melalui simulasi. Fitur tambahan xpadneo, seperti getaran pada pemicu dan informasi daya baterai, tidak tersedia pada *boot* EAC. Pengendali berkabel memakai pengandar `xpad`, yang sudah disertakan dalam kernel EAC.
+
+Berkas di `/etc` menggantikan aturan bawaan paket xpadneo, sehingga perubahan pada aturan itu melalui pembaruan xpadneo tidak berlaku sampai Anda menghapus berkas pengganti tersebut.
+
 ## Berpindah di antara Kedua *Boot*
 
 | Tujuan | Secure Boot pada *firmware* | Selanjutnya |
@@ -300,7 +326,7 @@ Pada pengujian, pengaturan pustaka tersebut digunakan. Belum diketahui apakah pe
    sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), serta `/etc/xdg/eclean-kernel.rc` jika baris pertamanya menyatakan bahwa berkas itu ditambahkan oleh `install-eac-boot`.
+5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), serta `/etc/xdg/eclean-kernel.rc` jika baris pertamanya menyatakan bahwa berkas itu ditambahkan oleh `install-eac-boot`. Jika Anda memasang berkas dari `gamepad/`, hapus juga `/etc/udev/rules.d/60-xpadneo.rules` dan `/etc/modprobe.d/zz-xbox-fallback.conf`.
 
 ## Yang Telah Diuji
 

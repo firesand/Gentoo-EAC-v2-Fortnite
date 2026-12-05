@@ -1,0 +1,16 @@
+# Replacement for /usr/lib/udev/rules.d/60-xpadneo.rules from games-util/xpadneo.
+# Install as /etc/udev/rules.d/60-xpadneo.rules; a file of the same name there
+# takes the place of the packaged one.
+#
+# The packaged rule takes an Xbox controller away from whichever driver holds it
+# and hands it to xpadneo. On a kernel that has no xpadneo module (the Easy
+# Anti-Cheat boot, or a new kernel before xpadneo is rebuilt for it) the first
+# half still happens and the second half fails, so the controller ends up with
+# no driver at all.
+#
+# These are the same rules with one added condition, TEST==..., so that a
+# controller is only handed over when the xpadneo driver is actually loaded.
+# Otherwise the kernel's own driver keeps it.
+ACTION=="bind", SUBSYSTEM=="hid", DRIVER!="xpadneo", KERNEL=="0005:045E:*", KERNEL=="*:02FD.*|*:02E0.*|*:0B05.*|*:0B13.*|*:0B20.*|*:0B22.*", TEST=="/sys/bus/hid/drivers/xpadneo", ATTR{driver/unbind}="%k", ATTR{[drivers/hid:xpadneo]bind}="%k"
+ACTION=="bind", SUBSYSTEM=="hid", DRIVER!="xpadneo", KERNEL=="0005:0B05:1ABD.*", TEST=="/sys/bus/hid/drivers/xpadneo", ATTR{driver/unbind}="%k", ATTR{[drivers/hid:xpadneo]bind}="%k"
+ACTION!="remove", DRIVERS=="xpadneo", SUBSYSTEM=="input", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess", MODE="0664", ENV{LIBINPUT_IGNORE_DEVICE}="1"

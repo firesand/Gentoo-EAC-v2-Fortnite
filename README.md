@@ -51,7 +51,7 @@ Only this layout has been run: GRUB as the main boot loader, dracut, OpenRC with
 - **Disk encryption and Windows.** Replacing the Secure Boot keys changes what the TPM measures. BitLocker will ask for its recovery key, and a LUKS volume bound to the TPM will ask for its passphrase. Have them ready.
 - **The revocation list is emptied.** Deleting the keys also deletes the firmware's list of revoked boot files (`dbx`), and these steps do not restore it.
 - **Normal Gentoo will not start while Secure Boot is on**, unless your own boot loader and kernels are signed with your own key. Either switch Secure Boot off for normal Gentoo, or sign them (see the Gentoo Wiki article "Secure Boot").
-- **The Fortnite boot is locked down.** Only modules signed with that kernel load, so nothing you built through Portage for your own kernel is available there (xpadneo, VirtualBox, v4l2loopback and so on). Hibernation and tools that write to low-level hardware registers do not work either.
+- **The Fortnite boot is locked down.** Only modules signed with that kernel load, so nothing you built through Portage for your own kernel is available there (xpadneo, VirtualBox, v4l2loopback and so on). For xpadneo, see "Xbox controllers and xpadneo". Hibernation and tools that write to low-level hardware registers do not work either.
 - **The NVIDIA driver version is pinned** to what CachyOS built for, in your normal boot too.
 
 ## Get the files
@@ -232,6 +232,32 @@ Install Fortnite and start it. On the first start the launcher offers to downloa
 
 In the tested run the library setting was present. Whether the launcher needs it is not known.
 
+## Xbox controllers and xpadneo
+
+If you use `games-util/xpadneo`, an Xbox controller on Bluetooth stops working in the Gentoo EAC boot: it connects, but ends up with no driver. xpadneo cannot be loaded there, and its udev rule still takes the controller away from the kernel's own driver. The same happens in your normal boot on a new kernel for which xpadneo has not been rebuilt yet.
+
+Replace that rule with the version in `gamepad/`. It is the same rule with one added condition: a controller is only handed to xpadneo when that driver is loaded.
+
+```bash
+sudo install -m 0644 gamepad/60-xpadneo.rules /etc/udev/rules.d/60-xpadneo.rules
+```
+
+```bash
+sudo udevadm control --reload
+```
+
+Then switch the controller off and on again.
+
+Optionally, let the kernel's Xbox driver load by itself wherever xpadneo is missing. Without this the controller runs on the generic driver, which has no rumble.
+
+```bash
+sudo install -m 0644 gamepad/zz-xbox-fallback.conf /etc/modprobe.d/zz-xbox-fallback.conf
+```
+
+On the tested machine, an Xbox One S controller (ID 02FD) kept the kernel's `microsoft` driver and got a joystick device once the rule was replaced. The optional fallback was checked in a dry run only. xpadneo's extras, such as trigger rumble and the battery level, are not available in the EAC boot. A wired controller uses the `xpad` driver, which the EAC kernel includes.
+
+The file in `/etc` takes the place of xpadneo's packaged rule, so a later change to that rule by an xpadneo update has no effect until you remove the replacement.
+
 ## Switching between the two boots
 
 | To do this | Secure Boot in the firmware | Then |
@@ -298,7 +324,7 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
    sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), and `/etc/xdg/eclean-kernel.rc` if its first line says it was added by `install-eac-boot`.
+5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), and `/etc/xdg/eclean-kernel.rc` if its first line says it was added by `install-eac-boot`. If you installed the files from `gamepad/`, remove `/etc/udev/rules.d/60-xpadneo.rules` and `/etc/modprobe.d/zz-xbox-fallback.conf` as well.
 
 ## What was tested
 
