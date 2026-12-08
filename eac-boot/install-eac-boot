@@ -267,7 +267,13 @@ fi
 older=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -name '*-cachyos-eac' ! -name "$krel" -printf '%p ' 2>/dev/null || true)
 if [ -n "$older" ]; then
     say "Modules of older EAC kernels are still on disk"
-    note "They are no longer used. A kernel clean-up tool removes them as leftovers, or do it yourself:"
+    if [[ " $older" == *" /usr/lib/modules/$(uname -r) "* ]]; then
+        note "/usr/lib/modules/$(uname -r) belongs to the kernel that is running right now."
+        note "Keep it until you have restarted into the new kernel. After that it is no longer used."
+        note "A kernel clean-up tool removes such leftovers, or do it yourself after the restart:"
+    else
+        note "They are no longer used. A kernel clean-up tool removes them as leftovers, or do it yourself:"
+    fi
     note "sudo rm -rf $older"
 fi
 
