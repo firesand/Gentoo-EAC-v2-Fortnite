@@ -177,6 +177,12 @@ def last_error(text):
     return lines[-1] if lines else "It gave no explanation."
 
 
+def tilde(text):
+    """Paths below the home folder written with ~, which keeps the lines short."""
+    home = str(Path.home())
+    return text.replace(home + "/", "~/") if len(home) > 1 else text
+
+
 def badge(text, color):
     return ('<span style="background-color:%s; color:#ffffff;">&nbsp;%s&nbsp;</span>'
             % (color, html.escape(text)))
@@ -331,7 +337,9 @@ class Window(QtWidgets.QMainWindow):
         self.output.setReadOnly(True)
         self.output.setMaximumBlockCount(5000)
         self.output.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
-        self.output.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        # Long lines continue on the next line instead of running off the edge.
+        self.output.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.output.setWordWrapMode(QtGui.QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         box.addWidget(self.output_title)
         box.addWidget(self.output, 1)
         split.addWidget(left)
@@ -732,7 +740,10 @@ class Window(QtWidgets.QMainWindow):
         if not task.quiet:
             self.output.clear()
             self.output_title.setText("Output: %s" % task.title)
-            self._append("$ %s\n\n" % shlex.join(argv))
+            shown = shlex.join(argv)
+            if extra and not task.root:    # for root they are already in the command, behind env
+                shown = " ".join("%s=%s" % (key, shlex.quote(value)) for key, value in sorted(extra.items())) + " " + shown
+            self._append("$ %s\n\n" % tilde(shown))
         self.status.setText(task.title + "…")
         self.progress.setRange(0, 0)
         self.progress.show()
@@ -807,7 +818,7 @@ class Window(QtWidgets.QMainWindow):
                 self._append("\n[finished]\n")
             else:
                 self._append("\n[ended with exit code %d]\n" % code)
-            self._append("[saved as %s]\n" % self.log)
+            self._append("[saved as %s]\n" % tilde(str(self.log)))
         self.proc.deleteLater()
         self.proc = None
         self.task = None

@@ -292,7 +292,9 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
 - **What it needs:** `dev-python/pyqt6` or `dev-python/pyside`, with the `gui` and `widgets` USE flags.
 - **Application menu:** `./gui/eac-gui --install-launcher` adds it as "Gentoo EAC", and `--remove-launcher` takes it out again.
 
-It does nothing that the scripts do not do, and every command in this section keeps working without it.
+It does nothing that the scripts do not do, and every command in this section keeps working without it. [`gui/README.md`](gui/README.md) describes it in full, with more screenshots.
+
+![The window in the Fortnite boot, with everything up to date](gui/screenshots/up-to-date.png)
 
 ## When something goes wrong
 
@@ -340,7 +342,7 @@ It does nothing that the scripts do not do, and every command in this section ke
    sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), and `/etc/xdg/eclean-kernel.rc` if its first line says it was added by `install-eac-boot`. If you installed the files from `gamepad/`, remove `/etc/udev/rules.d/60-xpadneo.rules` and `/etc/modprobe.d/zz-xbox-fallback.conf` as well.
+5. Remove the Portage entries you added (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), and `/etc/xdg/eclean-kernel.rc` if its first line says it was added by `install-eac-boot`. If you installed the files from `gamepad/`, remove `/etc/udev/rules.d/60-xpadneo.rules` and `/etc/modprobe.d/zz-xbox-fallback.conf` as well. If you used the window, run `./gui/eac-gui --remove-launcher` and delete `~/.local/state/eac-gui`.
 
 ## What was tested
 

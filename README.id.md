@@ -12,7 +12,7 @@ Tidak ada yang dipalsukan atau diakali. Gim melihat rantai *boot* asli yang dita
 >
 > Skrip dan panduan ini ditulis dengan bantuan model kecerdasan buatan (Claude) dan diuji oleh penulisnya. Bacalah skrip-skrip tersebut sebelum menjalankannya; tiga di antaranya dijalankan sebagai *root*.
 
-Pesan yang ditampilkan skrip dan berkas `eac-openrc/README.md` hanya tersedia dalam bahasa Inggris.
+Pesan yang ditampilkan skrip, teks pada jendela `gui/eac-gui`, serta berkas `eac-openrc/README.md` dan `gui/README.md` hanya tersedia dalam bahasa Inggris.
 
 ## Cara Kerja
 
@@ -294,7 +294,9 @@ Berkas di `/etc` menggantikan aturan bawaan paket xpadneo, sehingga perubahan pa
 - **Yang diperlukan:** `dev-python/pyqt6` atau `dev-python/pyside`, dengan *flag* USE `gui` dan `widgets`.
 - **Menu aplikasi:** `./gui/eac-gui --install-launcher` menambahkannya dengan nama "Gentoo EAC", dan `--remove-launcher` menghapusnya kembali.
 
-Program ini tidak melakukan apa pun di luar yang dilakukan skrip, dan semua perintah pada bagian ini tetap dapat digunakan tanpa program tersebut. Teks pada jendelanya berbahasa Inggris.
+Program ini tidak melakukan apa pun di luar yang dilakukan skrip, dan semua perintah pada bagian ini tetap dapat digunakan tanpa program tersebut. Penjelasan lengkapnya, beserta tangkapan layar lain, terdapat dalam [`gui/README.md`](gui/README.md).
+
+![Jendela pada boot Fortnite ketika semuanya sudah mutakhir](gui/screenshots/up-to-date.png)
 
 ## Jika Terjadi Masalah
 
@@ -342,7 +344,7 @@ Program ini tidak melakukan apa pun di luar yang dilakukan skrip, dan semua peri
    sudo rm -rf /usr/lib/modules/*-cachyos-eac /boot/bzImage-9999-eac-* /usr/share/cachyos-eac /var/lib/eac-gentoo
    ```
 
-5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), serta `/etc/xdg/eclean-kernel.rc` jika baris pertamanya menyatakan bahwa berkas itu ditambahkan oleh `install-eac-boot`. Jika Anda memasang berkas dari `gamepad/`, hapus juga `/etc/udev/rules.d/60-xpadneo.rules` dan `/etc/modprobe.d/zz-xbox-fallback.conf`.
+5. Hapus entri Portage yang Anda tambahkan (`/etc/portage/package.mask/eac-nvidia`, `/etc/portage/package.accept_keywords/eac`), serta `/etc/xdg/eclean-kernel.rc` jika baris pertamanya menyatakan bahwa berkas itu ditambahkan oleh `install-eac-boot`. Jika Anda memasang berkas dari `gamepad/`, hapus juga `/etc/udev/rules.d/60-xpadneo.rules` dan `/etc/modprobe.d/zz-xbox-fallback.conf`. Jika Anda menggunakan jendela, jalankan `./gui/eac-gui --remove-launcher` dan hapus `~/.local/state/eac-gui`.
 
 ## Yang Telah Diuji
 
