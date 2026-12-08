@@ -1,0 +1,1084 @@
+#!/usr/bin/python3
+"""eac-gui: a small window for keeping the Gentoo EAC boot up to date.
+
+It shows what is running, installed, downloaded and offered, tells you the
+next step, and starts the scripts in ../eac-boot for you. It runs as your
+normal user. The steps that change the system (install, restart, full check)
+are started through pkexec, which asks for the administrator password each
+time. It does nothing the scripts do not do.
+
+  ./eac-gui                      open the window
+  ./eac-gui --install-launcher   add "Gentoo EAC" to the application menu
+  ./eac-gui --remove-launcher    take it out again
+
+Needs PyQt6 (dev-python/pyqt6) or PySide6 (dev-python/pyside), and for the
+password prompt polkit with a running agent (KDE Plasma and GNOME have one).
+"""
+import codecs
+import datetime
+import html
+import os
+import re
+import shlex
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+try:
+    from PyQt6 import QtCore, QtGui, QtWidgets
+except ImportError:
+    try:
+        from PySide6 import QtCore, QtGui, QtWidgets
+    except ImportError:
+        sys.exit("eac-gui needs PyQt6 (dev-python/pyqt6) or PySide6 (dev-python/pyside).")
+Qt = QtCore.Qt
+
+HERE = Path(os.path.realpath(__file__)).parent
+# The three overrides below exist for testing.
+SCRIPTS = Path(os.environ.get("EAC_GUI_SCRIPTS") or HERE.parent / "eac-boot")
+STATE_FILE = Path(os.environ.get("EAC_GUI_STATE") or "/var/lib/eac-gentoo/state")
+ROOT_HELPER = os.environ.get("EAC_GUI_ROOT_HELPER") or "pkexec"
+LOG_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "eac-gui"
+
+EAC_SUFFIX = "-cachyos-eac"
+# Settings of the scripts that are handed on to them, also across pkexec
+# (which starts programs with an empty environment).
+PASSED_ON = ("EAC_ESP", "EAC_LABEL", "EAC_CMDLINE_BASE")
+GREEN, BLUE, AMBER, RED, GREY = "#2e9d57", "#3b82c4", "#c98500", "#d64045", "#7f8791"
+LEVEL_COLOR = {"ok": GREEN, "todo": BLUE, "warn": AMBER, "error": RED, "info": GREY, "busy": GREY}
+BADGE = {"OK": GREEN, "FAIL": RED, "SKIP": GREY, "NOTE": BLUE, "--": GREY}
+
+
+# ------------------------------------------------------------ reading the state
+def read_info(path):
+    """KEY=value lines of a file, as a dictionary; empty if it cannot be read."""
+    info = {}
+    try:
+        for line in Path(path).read_text(errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                info[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return info
+
+
+def running_kernel():
+    return os.uname().release
+
+
+def gentoo_nvidia():
+    """Version of x11-drivers/nvidia-drivers, found the same way the scripts do."""
+    try:
+        names = sorted(p.name for p in Path("/var/db/pkg/x11-drivers").glob("nvidia-drivers-*"))
+    except OSError:
+        names = []
+    if not names:
+        return ""
+    return re.sub(r"-r\d+$", "", names[0][len("nvidia-drivers-"):])
+
+
+def nvidia_hold():
+    """The package.mask file that holds the NVIDIA driver back, if there is one."""
+    base = Path("/etc/portage/package.mask")
+    try:
+        files = [base] if base.is_file() else sorted(p for p in base.rglob("*") if p.is_file())
+    except OSError:
+        return ""
+    for path in files:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        if any("x11-drivers/nvidia-drivers" in line.split("#", 1)[0] for line in lines):
+            return str(path)
+    return ""
+
+
+def free_megabytes(path):
+    try:
+        if not os.path.ismount(path):
+            return None
+        stat = os.statvfs(path)
+        return stat.f_bavail * stat.f_frsize // (1024 * 1024)
+    except OSError:
+        return None
+
+
+def short(release):
+    """7.3.7-2-cachyos-eac -> 7.3.7-2"""
+    return release[:-len(EAC_SUFFIX)] if release.endswith(EAC_SUFFIX) else release
+
+
+# --------------------------------------------------- reading the scripts' output
+CHECK_LINE = re.compile(r"^\[( OK |FAIL|SKIP|NOTE| -- )\] (.*)$")
+CHECK_SUMMARY = re.compile(r"^(All checks passed\.|No failures, but |\d+ check\(s\) failed)")
+
+
+def parse_check(text):
+    """eac-check's report as [[section title, [check, ...]], ...]."""
+    sections = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line or CHECK_SUMMARY.match(line):
+            continue
+        match = CHECK_LINE.match(line)
+        if match:
+            if not sections:
+                sections.append(["", []])
+            sections[-1][1].append({"status": match.group(1).strip(), "text": match.group(2), "hints": []})
+        elif line.startswith("       ") and sections and sections[-1][1]:
+            sections[-1][1][-1]["hints"].append(line.strip())
+        elif not line.startswith(" "):
+            sections.append([line, []])
+    return [section for section in sections if section[1]]
+
+
+def parse_list(text):
+    """What "fetch-cachyos-eac --list" reported."""
+    def find(pattern):
+        match = re.search(pattern, text, re.M)
+        return match.group(1).strip() if match else ""
+    offer = {
+        "offered": find(r"^\s*EAC kernel CachyOS offers:\s*(\S+)"),
+        "nvidia_needed": find(r"^\s*NVIDIA driver it is built for:\s*(.+)$"),
+        "compared_with": find(r"^\s*NVIDIA driver on Gentoo:\s*(.+)$"),
+        "result": find(r"^\s*Result:\s*(.+)$"),
+        "total": find(r"^\s*Total download:\s*(.+)$"),
+    }
+    if not re.fullmatch(r"[0-9][0-9.]*", offer["nvidia_needed"]):
+        offer["nvidia_needed"] = ""        # "not stated in the index", or no NVIDIA here
+    return offer
+
+
+def parse_entry(text):
+    """What "eac-entry show" reported."""
+    number = re.search(r"^Gentoo EAC is Boot([0-9A-Fa-f]{4})$", text, re.M)
+    order = re.search(r"^Boot order: (.*)$", text, re.M)
+    entry = {
+        "number": number.group(1) if number else "",
+        "order": order.group(1).strip() if order else "",
+    }
+    places = [item.strip().upper() for item in entry["order"].split(",")]
+    entry["in_order"] = bool(entry["number"]) and entry["number"].upper() in places
+    entry["first"] = entry["in_order"] and places[0] == entry["number"].upper()
+    return entry
+
+
+def last_error(text):
+    """The line of a script's output that says what went wrong."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("Error:"):
+            return line[len("Error:"):].strip()
+    return lines[-1] if lines else "It gave no explanation."
+
+
+def badge(text, color):
+    return ('<span style="background-color:%s; color:#ffffff;">&nbsp;%s&nbsp;</span>'
+            % (color, html.escape(text)))
+
+
+class Task:
+    """One command to run. done(exit code, complete output) is called afterwards."""
+
+    def __init__(self, key, title, argv, done, root=False, quiet=False, stoppable=False, env=None):
+        self.key, self.title, self.argv, self.done = key, title, argv, done
+        self.root, self.quiet, self.stoppable = root, quiet, stoppable
+        self.env = env or {}
+        self.stopped = False
+
+
+# -------------------------------------------------------------------- the window
+class Window(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Gentoo EAC")
+        self.facts = {}
+        self.offer = None            # result of the last "check for updates"
+        self.offer_error = ""
+        self.offer_time = ""
+        self.entry = {}
+        self.checks = None           # parsed eac-check report
+        self.checks_full = False     # whether it was the report made with root rights
+        self.notice = None           # (level, title, detail): result of the last action
+        self.queue = []
+        self.task = None
+        self.proc = None
+        self.log = None
+        self.started = 0.0
+        self.pending_return = False
+        self.decoder = None
+        self.values = {}
+        self.buttons = {}
+        self._build()
+        self.tail = QtCore.QTimer(self)
+        self.tail.setInterval(120)
+        self.tail.timeout.connect(self._read_log)
+        self.clock = QtCore.QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self._show_elapsed)
+
+        missing = [name for name in ("fetch-cachyos-eac", "install-eac-boot", "eac-check", "eac-entry")
+                   if not os.access(SCRIPTS / name, os.X_OK)]
+        self.usable = not missing
+        if missing:
+            self.notice = ("error", "The scripts were not found",
+                           "Looked for %s in %s. Keep this program in the gui folder of the project, "
+                           "next to eac-boot." % (", ".join(missing), SCRIPTS))
+        self.read_facts()
+        self.update_ui()
+        if self.usable:
+            self.refresh(check_updates=True)
+
+    # ----------------------------------------------------------------- layout
+    def _build(self):
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        outer = QtWidgets.QVBoxLayout(central)
+
+        banner = QtWidgets.QFrame()
+        banner.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        row = QtWidgets.QHBoxLayout(banner)
+        self.strip = QtWidgets.QFrame()
+        self.strip.setFixedWidth(8)
+        row.addWidget(self.strip)
+        column = QtWidgets.QVBoxLayout()
+        self.banner_title = QtWidgets.QLabel()
+        font = self.banner_title.font()
+        font.setBold(True)
+        font.setPointSizeF(font.pointSizeF() * 1.35)
+        self.banner_title.setFont(font)
+        self.banner_title.setWordWrap(True)
+        self.banner_detail = QtWidgets.QLabel()
+        self.banner_detail.setWordWrap(True)
+        self.banner_detail.setTextFormat(Qt.TextFormat.PlainText)
+        self.banner_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        column.addWidget(self.banner_title)
+        column.addWidget(self.banner_detail)
+        row.addLayout(column, 1)
+        outer.addWidget(banner)
+
+        facts = QtWidgets.QHBoxLayout()
+        facts.addWidget(self._group("EAC kernel", [
+            ("running", "Running now"),
+            ("installed", "Installed"),
+            ("staged", "Downloaded"),
+            ("offered", "CachyOS offers"),
+            ("previous", "Kept for going back"),
+        ]), 1)
+        facts.addWidget(self._group("NVIDIA driver (must be the same version everywhere)", [
+            ("nv_gentoo", "On Gentoo"),
+            ("nv_installed", "Installed EAC kernel"),
+            ("nv_staged", "Downloaded kernel"),
+            ("nv_offered", "Offered kernel"),
+        ]), 1)
+        outer.addLayout(facts)
+        outer.addWidget(self._group("Starting it", [("boot", "Firmware boot entry")]))
+
+        steps = QtWidgets.QHBoxLayout()
+        self._button(steps, "list", "1  Check for updates", self.do_list,
+                     "Asks CachyOS which EAC kernel it offers and whether it fits this system.\n"
+                     "Runs: fetch-cachyos-eac --list. Downloads only the package list; changes nothing.")
+        self._button(steps, "download", "2  Download", self.do_download,
+                     "Downloads the kernel, checks checksums, certificate and signatures, and unpacks it\n"
+                     "into the project folder. Runs: fetch-cachyos-eac. Changes nothing on the system.")
+        self._button(steps, "install", "3  Install", self.do_install, root=True, tip=
+                     "Installs the downloaded kernel and its boot entry. Runs: install-eac-boot, as administrator.\n"
+                     "GRUB, your own kernels and the boot order are not touched.")
+        self._button(steps, "reboot", "4  Restart into Gentoo EAC", self.do_reboot, root=True, tip=
+                     "Restarts the computer into the Fortnite boot (Gentoo EAC). Runs: eac-entry reboot,\n"
+                     "which selects that entry for the next start and then restarts.")
+        steps.addStretch(1)
+        self._button(steps, "fullcheck", "Full check", self.do_full_check, root=True, tip=
+                     "Runs eac-check as administrator, which adds the checks of the boot chain\n"
+                     "(signatures, enrolled certificate, what verified this boot). Changes nothing.")
+        more = QtWidgets.QToolButton()
+        more.setText("More")
+        more.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        more.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        menu = QtWidgets.QMenu(more)
+        self.act_refresh = menu.addAction("Read the state again", lambda: self.do_refresh())
+        self.act_preview = menu.addAction("Preview the installation (changes nothing)", lambda: self.do_preview())
+        self.act_whatif = menu.addAction("Would another NVIDIA driver version fit?…", lambda: self.do_whatif())
+        menu.addSeparator()
+        self.act_back = menu.addAction("Go back to the previous kernel", lambda: self.do_install(previous=True))
+        menu.addSeparator()
+        menu.addAction("Open the folder with the logs", lambda: self.open_logs())
+        more.setMenu(menu)
+        self.more = more
+        steps.addWidget(more)
+        outer.addLayout(steps)
+
+        split = QtWidgets.QSplitter(Qt.Orientation.Horizontal)
+        left = QtWidgets.QWidget()
+        box = QtWidgets.QVBoxLayout(left)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.checks_title = QtWidgets.QLabel()
+        self.checks_title.setWordWrap(True)
+        self.checks_view = QtWidgets.QTextBrowser()
+        self.checks_view.setOpenLinks(False)
+        box.addWidget(self.checks_title)
+        box.addWidget(self.checks_view, 1)
+        right = QtWidgets.QWidget()
+        box = QtWidgets.QVBoxLayout(right)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.output_title = QtWidgets.QLabel("Output of the last command")
+        self.output = QtWidgets.QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setMaximumBlockCount(5000)
+        self.output.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.output.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        box.addWidget(self.output_title)
+        box.addWidget(self.output, 1)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setChildrenCollapsible(False)
+        outer.addWidget(split, 1)
+
+        bar = self.statusBar()
+        self.status = QtWidgets.QLabel()
+        bar.addWidget(self.status, 1)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setFixedWidth(220)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        bar.addPermanentWidget(self.progress)
+        self.stop = QtWidgets.QPushButton("Stop")
+        self.stop.setToolTip("Stops the download. Nothing on the system is changed by it.")
+        self.stop.clicked.connect(lambda _=False: self.stop_task())
+        self.stop.hide()
+        bar.addPermanentWidget(self.stop)
+        self.resize(1080, 780)
+        self.setMinimumSize(820, 560)
+
+    def _group(self, title, rows):
+        box = QtWidgets.QGroupBox(title)
+        grid = QtWidgets.QGridLayout(box)
+        grid.setColumnStretch(1, 1)
+        grid.setHorizontalSpacing(14)
+        for line, (key, caption) in enumerate(rows):
+            value = QtWidgets.QLabel()
+            value.setTextFormat(Qt.TextFormat.RichText)
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(QtWidgets.QLabel(caption), line, 0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(value, line, 1)
+            self.values[key] = value
+        return box
+
+    def _button(self, layout, key, text, slot, tip="", root=False):
+        button = QtWidgets.QPushButton(text)
+        if root:
+            icon = QtGui.QIcon.fromTheme("dialog-password")
+            if not icon.isNull():
+                button.setIcon(icon)
+            tip += "\nAsks for the administrator password."
+        button.setToolTip(tip)
+        button.clicked.connect(lambda _=False: slot())
+        button.plain_font = button.font()
+        layout.addWidget(button)
+        self.buttons[key] = button
+
+    # ------------------------------------------------------------------ state
+    def read_facts(self):
+        state = read_info(STATE_FILE)
+        staging = read_info(SCRIPTS / "staging" / "EAC-STAGING-INFO")
+        previous = read_info(SCRIPTS / "staging.previous" / "EAC-STAGING-INFO")
+        esp = os.environ.get("EAC_ESP") or state.get("ESP") or "/boot/efi"
+        self.facts = {
+            "running": running_kernel(),
+            "installed": state.get("KERNEL_RELEASE", ""),
+            "installed_nvidia": state.get("NVIDIA_VERSION", ""),
+            "installed_date": state.get("INSTALLED", ""),
+            "staged": staging.get("KERNEL_RELEASE", ""),
+            "staged_nvidia": staging.get("NVIDIA_VERSION", ""),
+            "staged_date": staging.get("FETCHED", ""),
+            "previous": previous.get("KERNEL_RELEASE", ""),
+            "previous_nvidia": previous.get("NVIDIA_VERSION", ""),
+            "nvidia": gentoo_nvidia(),
+            "hold": nvidia_hold(),
+            "esp": esp,
+            "esp_free": free_megabytes(esp),
+        }
+
+    def script_env(self):
+        """Settings of the scripts to hand on, as a dictionary."""
+        env = {key: os.environ[key] for key in PASSED_ON if os.environ.get(key)}
+        if "EAC_ESP" not in env and self.facts.get("esp", "/boot/efi") != "/boot/efi":
+            env["EAC_ESP"] = self.facts["esp"]
+        return env
+
+    def failures(self, section=None):
+        found = []
+        for title, items in self.checks or []:
+            if section is None or title == section:
+                found += [item for item in items if item["status"] == "FAIL"]
+        return found
+
+    def advice(self):
+        """(level, title, detail, key of the button to press next) from what is known."""
+        f = self.facts
+        running, installed, staged = f["running"], f["installed"], f["staged"]
+        nvidia = f["nvidia"]
+        offer = self.offer or {}
+        offered, needed = offer.get("offered", ""), offer.get("nvidia_needed", "")
+        in_eac = running.endswith(EAC_SUFFIX)
+        checking = any(task.key == "list" for task in self.queue + ([self.task] if self.task else []))
+
+        if not installed and not staged:
+            return ("info", "Not set up yet",
+                    "No EAC kernel is installed or downloaded here. Follow the steps in README.md first: "
+                    "they also set up Epic's service and the Secure Boot keys, which this window does not do. "
+                    "After that, this window keeps the result up to date.", None)
+
+        offer_misfit = bool(offered and needed and nvidia and needed != nvidia)
+        installed_misfit = bool(installed and f["installed_nvidia"] and nvidia and f["installed_nvidia"] != nvidia)
+        staged_fits = bool(staged) and (not f["staged_nvidia"] or f["staged_nvidia"] == nvidia)
+
+        if installed_misfit:
+            text = ("Gentoo now has NVIDIA %s, but the installed EAC kernel %s has modules for %s. "
+                    "Started like this, the Fortnite boot has no working graphics. "
+                    % (nvidia, short(installed), f["installed_nvidia"]))
+            title = "The Fortnite boot no longer matches your NVIDIA driver"
+            if staged != installed and staged_fits:
+                return ("error", title, text + "The downloaded kernel %s fits: press step 3, Install." % short(staged), "install")
+            if offered and not offer_misfit:
+                return ("error", title, text + "CachyOS offers %s, which fits: press step 2, Download, then step 3."
+                        % short(offered), "download")
+            if offered:
+                return ("error", title, text + "CachyOS has no kernel for %s yet (the one it offers is built for %s). "
+                        "Until it has, put x11-drivers/nvidia-drivers-%s back on Gentoo, or stay in the normal boot."
+                        % (nvidia, needed, f["installed_nvidia"]), None)
+            return ("error", title, text + "Press step 1 to see whether CachyOS has a kernel that fits.", "list")
+
+        if offer_misfit and offered != installed:
+            text = ("CachyOS's kernel %s is built for NVIDIA %s and Gentoo has %s. The two must be exactly the same "
+                    "version, so this kernel cannot be used yet. What is installed keeps working. To update, raise "
+                    "x11-drivers/nvidia-drivers to %s on Gentoo first, then do steps 2 and 3 here before you start "
+                    "the Fortnite boot again." % (short(offered), needed, nvidia, needed))
+            if f["hold"]:
+                text += " The driver is held at its version by %s." % f["hold"]
+            return ("warn", "Wait with this update: it needs NVIDIA driver %s" % needed, text, None)
+
+        broken = self.failures("Installed files")
+        if broken:
+            text = broken[0]["text"] + ". "
+            if staged == installed:
+                return ("error", "Repair needed", text + "Press step 3, Install: it puts every file back.", "install")
+            return ("error", "Repair needed", text + "Press step 2, Download, then step 3, Install.", "download")
+
+        if offered and offered != installed:
+            if staged == offered:
+                return ("todo", "Ready to install: %s" % short(offered),
+                        "The files are downloaded and checked. Press step 3, Install. It asks for the administrator "
+                        "password and takes about a minute. Your normal Gentoo boot is not touched.", "install")
+            size = " (%s)" % offer["total"] if offer.get("total") else ""
+            have = "You have %s. " % short(installed) if installed else ""
+            fits = ", built for the NVIDIA driver you have (%s)" % needed if needed else ""
+            return ("todo", "Update available: %s" % short(offered),
+                    "%sCachyOS offers %s%s. You only need it when Epic or the driver calls for it. If you take it, "
+                    "the files of the kernel you have now are kept for going back. Press step 2, Download%s."
+                    % (have, short(offered), fits, size), "download")
+
+        if staged and staged != installed and not offered and staged_fits:
+            return ("todo", "Ready to install: %s" % short(staged),
+                    "This kernel is downloaded but not installed%s. Press step 3, Install."
+                    % (" (installed: %s)" % short(installed) if installed else ""), "install")
+
+        if checking and not offered:
+            return ("busy", "Checking for updates…", "Asking CachyOS which EAC kernel it offers.", None)
+
+        if not offered:
+            reason = " (%s)" % self.offer_error if self.offer_error else ""
+            return ("info", "Installed: %s" % short(installed),
+                    "Could not ask CachyOS whether there is a newer kernel%s. What is installed keeps working. "
+                    "Press step 1 to try again." % reason, "list")
+
+        newest = "EAC kernel %s is installed and is the one CachyOS offers. " % short(installed)
+        if not in_eac:
+            return ("ok", "Up to date",
+                    newest + "You are in your normal Gentoo boot. Press step 4 when you want to play.", "reboot")
+        if running != installed:
+            return ("todo", "Restart to use the new kernel",
+                    "%s is installed, but this session still runs %s. Press step 4, Restart into Gentoo EAC, "
+                    "then Full check." % (short(installed), short(running)), "reboot")
+        failed = self.failures()
+        if failed:
+            return ("warn", "%d check(s) failed in this boot" % len(failed),
+                    "The first one: %s. The list below has all of them." % failed[0]["text"], None)
+        if self.checks is not None and not self.checks_full:
+            return ("ok", "Up to date, and in the Fortnite boot",
+                    newest + "The checks that need no password passed. Press Full check to verify the boot "
+                    "chain as well.", "fullcheck")
+        return ("ok", "Up to date and ready to play", newest + "You are in the Fortnite boot.", None)
+
+    # ---------------------------------------------------------------- display
+    def update_ui(self):
+        f = self.facts
+        offer = self.offer or {}
+        nvidia = f["nvidia"]
+        in_eac = f["running"].endswith(EAC_SUFFIX)
+
+        def mono(text):
+            return "<b>%s</b>" % html.escape(text)
+
+        def fit(version):
+            if not version:
+                return "none (no NVIDIA modules)" if not nvidia else "unknown"
+            if not nvidia:
+                return mono(version)
+            mark = badge("matches", GREEN) if version == nvidia else badge("does not match", RED)
+            return "%s &nbsp;%s" % (mono(version), mark)
+
+        self.values["running"].setText("%s · %s" % (
+            mono(f["running"]), "the Fortnite boot (Gentoo EAC)" if in_eac else "your normal Gentoo boot"))
+        self.values["installed"].setText(
+            "%s · since %s" % (mono(f["installed"]), html.escape(f["installed_date"] or "?"))
+            if f["installed"] else "nothing yet")
+        if f["staged"]:
+            where = "same as installed" if f["staged"] == f["installed"] else badge("not installed yet", BLUE)
+            self.values["staged"].setText("%s · fetched %s · %s" % (
+                mono(f["staged"]), html.escape(f["staged_date"] or "?"), where))
+        else:
+            self.values["staged"].setText("nothing yet")
+        if offer.get("offered"):
+            same = "you have it" if offer["offered"] == f["installed"] else badge("newer than installed", BLUE)
+            self.values["offered"].setText("%s · %s · checked %s" % (mono(offer["offered"]), same, self.offer_time))
+        elif self.offer_error:
+            self.values["offered"].setText("could not be read: %s" % html.escape(self.offer_error))
+        else:
+            self.values["offered"].setText("not checked yet")
+        self.values["previous"].setText(
+            mono(f["previous"]) if f["previous"]
+            else "nothing yet (the next update keeps the current one)")
+
+        hold = " · held at this version by %s" % html.escape(f["hold"]) if f["hold"] else ""
+        self.values["nv_gentoo"].setText((mono(nvidia) + hold) if nvidia else "not installed")
+        self.values["nv_installed"].setText(fit(f["installed_nvidia"]) if f["installed"] else "nothing yet")
+        self.values["nv_staged"].setText(fit(f["staged_nvidia"]) if f["staged"] else "nothing yet")
+        if offer.get("offered"):
+            self.values["nv_offered"].setText(fit(offer["nvidia_needed"]))
+        else:
+            self.values["nv_offered"].setText("not checked yet")
+
+        entry = self.entry
+        if entry.get("number"):
+            if entry["first"]:
+                place = "Gentoo EAC is first, so the computer starts it by default"
+            elif entry["in_order"]:
+                place = "Gentoo EAC is in it, but not first"
+            else:
+                place = "Gentoo EAC is not in it"
+            text = "%s · boot order %s (%s)" % (
+                mono("Boot" + entry["number"]), html.escape(entry["order"] or "unknown"), place)
+        elif entry:
+            text = "none found: %s" % html.escape(entry.get("error", ""))
+        else:
+            text = "…"
+        if f["esp_free"] is not None:
+            text += " · %s has %d MB free" % (html.escape(f["esp"]), f["esp_free"])
+        self.values["boot"].setText(text)
+
+        # The result of the last action stays on show until the next one starts.
+        level, title, detail, wanted = self.advice()
+        if self.notice:
+            (level, title, detail), wanted = self.notice, None
+        self.strip.setStyleSheet("background-color: %s; border-radius: 3px;" % LEVEL_COLOR[level])
+        self.banner_title.setText(title)
+        self.banner_detail.setText(detail)
+
+        idle = self.task is None and not self.queue and self.usable
+        staged_fits = bool(f["staged"]) and (not f["staged_nvidia"] or f["staged_nvidia"] == nvidia)
+        previous_fits = bool(f["previous"]) and (not f["previous_nvidia"] or f["previous_nvidia"] == nvidia)
+        offer_misfit = bool(offer.get("offered") and offer.get("nvidia_needed") and nvidia
+                            and offer["nvidia_needed"] != nvidia)
+        enabled = {
+            "list": idle,
+            "download": idle and not offer_misfit,
+            "install": idle and staged_fits,
+            "reboot": idle and bool(f["installed"]) and bool(entry.get("number")),
+            "fullcheck": idle,
+        }
+        if f["staged"] and f["staged"] == f["installed"]:
+            self.buttons["install"].setText("3  Install again (repair)")
+        elif f["staged"]:
+            self.buttons["install"].setText("3  Install %s" % short(f["staged"]))
+        else:
+            self.buttons["install"].setText("3  Install")
+        for key, button in self.buttons.items():
+            button.setEnabled(enabled[key])
+            font = QtGui.QFont(button.plain_font)
+            font.setBold(key == wanted and enabled[key])
+            button.setFont(font)
+            button.setDefault(key == wanted and enabled[key])
+        self.more.setEnabled(idle)
+        self.act_preview.setEnabled(bool(f["staged"]))
+        self.act_back.setEnabled(previous_fits)
+        self.act_back.setText("Go back to the previous kernel (%s)" % short(f["previous"]) if f["previous"]
+                              else "Go back to the previous kernel (none kept yet)")
+        self._show_checks()
+
+    def _show_checks(self):
+        if self.checks is None:
+            self.checks_title.setText("<b>Checks</b>")
+            self.checks_view.setHtml("<p>Reading…</p>" if self.usable else "")
+            return
+        count = {"OK": 0, "FAIL": 0, "SKIP": 0}
+        for _, items in self.checks:
+            for item in items:
+                if item["status"] in count:
+                    count[item["status"]] += 1
+        summary = "%d passed · %d failed" % (count["OK"], count["FAIL"])
+        in_eac = self.facts["running"].endswith(EAC_SUFFIX)
+        if count["FAIL"] and not in_eac:
+            here = len(self.failures("Installed files")) + len(self.failures("Easy Anti-Cheat service"))
+            summary += (" (%d of them about the Fortnite boot's files or the service)" % here if here
+                        else " (all about the boot running now, not the Fortnite boot)")
+        if count["SKIP"]:
+            summary += " · %d skipped (they need the password: press Full check)" % count["SKIP"]
+        kind = "full report" if self.checks_full else "without the password"
+        self.checks_title.setText("<b>Checks</b> (%s): %s" % (kind, html.escape(summary)))
+        parts = []
+        if not in_eac:
+            parts.append("<p><i>You are in your normal Gentoo boot. Firmware, Kernel, IOMMU, NVIDIA and Boot chain "
+                         "describe the boot that is running now, so failures there say nothing about the Fortnite "
+                         "boot: look at them again after restarting into it. Installed files and the service "
+                         "can be judged from here.</i></p>")
+        for title, items in self.checks:
+            parts.append("<p style='margin-bottom:2px;'><b>%s</b></p><table cellspacing='0' cellpadding='2'>"
+                         % html.escape(title))
+            for item in items:
+                text = html.escape(item["text"].replace("(needs sudo)", "(needs the password)"))
+                for hint in item["hints"]:
+                    text += "<br><i>%s</i>" % html.escape(hint)
+                parts.append("<tr><td width='46' align='center' style='white-space:nowrap;'>%s</td><td>%s</td></tr>"
+                             % (badge(item["status"], BADGE.get(item["status"], GREY)), text))
+            parts.append("</table>")
+        self.checks_view.setHtml("".join(parts))
+
+    # ----------------------------------------------------------- running tasks
+    def script(self, name):
+        return str(SCRIPTS / name)
+
+    def enqueue(self, *tasks):
+        self.queue += tasks
+        self._start_next()
+        self.update_ui()
+
+    def _start_next(self):
+        if self.task is not None:
+            return
+        if not self.queue:
+            self.status.setText("Ready.")
+            self.progress.hide()
+            self.stop.hide()
+            return
+        task = self.task = self.queue.pop(0)
+        argv, extra = list(task.argv), dict(self.script_env())
+        extra.update(task.env)
+        if task.root:
+            if not shutil.which(ROOT_HELPER):
+                self.task = None
+                self.queue.clear()
+                self.notice = ("error", "pkexec is not installed",
+                               "The password prompt needs sys-auth/polkit. Without it, use the commands in a "
+                               "terminal instead: sudo %s" % shlex.join(argv))
+                self._start_next()
+                return
+            if extra:
+                argv = ["/usr/bin/env"] + ["%s=%s" % pair for pair in sorted(extra.items())] + argv
+            argv = [ROOT_HELPER] + argv
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            folder = LOG_DIR
+        except OSError:
+            folder = Path(tempfile.mkdtemp(prefix="eac-gui-"))
+        self.log = folder / (task.key + ".log")
+        self.log_pos = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending_return = False
+        self.started = time.monotonic()
+
+        proc = self.proc = QtCore.QProcess(self)
+        proc.setProgram(argv[0])
+        proc.setArguments(argv[1:])
+        # Into a file, not a pipe: if this window dies, a script that is half-way
+        # through installing still finishes instead of stopping at its next message.
+        proc.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
+        proc.setStandardOutputFile(str(self.log))
+        proc.setStandardInputFile(QtCore.QProcess.nullDevice())
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        env.remove("EAC_STAGING")      # this window always works with eac-boot/staging
+        if not task.root:
+            for key, value in extra.items():
+                env.insert(key, value)
+        proc.setProcessEnvironment(env)
+        if task.stoppable:
+            try:                       # own process group, so that Stop reaches curl as well
+                parameters = QtCore.QProcess.UnixProcessParameters()
+                parameters.flags = QtCore.QProcess.UnixProcessFlag.CreateNewSession
+                proc.setUnixProcessParameters(parameters)
+            except (AttributeError, TypeError):
+                pass
+        proc.finished.connect(lambda code, status: self._finished(code, status))
+        proc.errorOccurred.connect(lambda error: self._failed_to_start(error))
+
+        if not task.quiet:
+            self.output.clear()
+            self.output_title.setText("Output: %s" % task.title)
+            self._append("$ %s\n\n" % shlex.join(argv))
+        self.status.setText(task.title + "…")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.stop.setVisible(task.stoppable)
+        self.tail.start()
+        self.clock.start()
+        proc.start()
+
+    def _read_log(self):
+        try:
+            with open(self.log, "rb") as handle:
+                handle.seek(self.log_pos)
+                data = handle.read()
+        except OSError:
+            return
+        self.log_pos += len(data)
+        if data and self.task and not self.task.quiet:
+            self._append(self.decoder.decode(data))
+
+    def _append(self, text):
+        """Add text to the output. A carriage return rewrites the line, as in a terminal."""
+        cursor = self.output.textCursor()
+        cursor.movePosition(QtGui.QTextCursor.MoveOperation.End)
+        for part in re.split(r"(\n|\r)", text):
+            if part == "\n":
+                cursor.insertBlock()
+                self.pending_return = False
+            elif part == "\r":
+                self.pending_return = True
+            elif part:
+                if self.pending_return:
+                    cursor.movePosition(QtGui.QTextCursor.MoveOperation.StartOfBlock,
+                                        QtGui.QTextCursor.MoveMode.KeepAnchor)
+                    cursor.removeSelectedText()
+                    self.pending_return = False
+                cursor.insertText(part)
+                if self.task and self.task.key == "download":
+                    # curl's progress line ends in a percentage; show it in the bar as well
+                    percent = re.search(r"#\s+(\d{1,3}\.\d)%$", cursor.block().text())
+                    if percent:
+                        self.progress.setRange(0, 1000)
+                        self.progress.setValue(min(1000, int(float(percent.group(1)) * 10)))
+        self.output.setTextCursor(cursor)
+        self.output.ensureCursorVisible()
+
+    def _show_elapsed(self):
+        if self.task:
+            seconds = int(time.monotonic() - self.started)
+            self.status.setText("%s… %d:%02d" % (self.task.title, seconds // 60, seconds % 60))
+
+    def _failed_to_start(self, error):
+        if error == QtCore.QProcess.ProcessError.FailedToStart:
+            self._finished(-1, None)
+
+    def _finished(self, code, status):
+        task = self.task
+        if task is None:
+            return
+        self.tail.stop()
+        self.clock.stop()
+        self._read_log()
+        try:
+            text = self.log.read_text(errors="replace")
+        except OSError:
+            text = ""
+        if status == QtCore.QProcess.ExitStatus.CrashExit and not task.stopped:
+            code = -1
+        if not task.quiet:
+            if task.stopped:
+                self._append("\n[stopped]\n")
+            elif code == 0:
+                self._append("\n[finished]\n")
+            else:
+                self._append("\n[ended with exit code %d]\n" % code)
+            self._append("[saved as %s]\n" % self.log)
+        self.proc.deleteLater()
+        self.proc = None
+        self.task = None
+        # A password prompt that was closed or refused is the same for every action.
+        if task.root and code in (126, 127):
+            self.queue.clear()
+            if code == 126:
+                self.notice = ("info", "Nothing was done", "The password prompt was closed, so “%s” did not start."
+                               % task.title)
+            else:
+                self.notice = ("error", "Not allowed",
+                               "“%s” did not start: the password was not accepted, or no password prompt could "
+                               "be shown (%s)." % (task.title, last_error(text)))
+        elif code == -1 and not task.stopped:
+            self.queue.clear()
+            self.notice = ("error", "“%s” could not be started" % task.title,
+                           "The program did not start or ended abnormally: %s" % shlex.join(task.argv))
+        else:
+            task.done(code, text, task)
+        self._start_next()
+        self.update_ui()
+
+    def stop_task(self):
+        if not (self.task and self.task.stoppable and self.proc):
+            return
+        self.task.stopped = True
+        pid = int(self.proc.processId() or 0)
+        try:
+            if pid <= 1 or os.getpgid(pid) != pid:
+                raise OSError("not the leader of its own process group")
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            self.proc.terminate()
+        QtCore.QTimer.singleShot(3000, lambda proc=self.proc: proc is self.proc and proc.kill())
+
+    def closeEvent(self, event):
+        task = self.task
+        if task and task.root:
+            QtWidgets.QMessageBox.information(
+                self, "Still working",
+                "“%s” is running with administrator rights and cannot be stopped from here. "
+                "Please wait until it has finished." % task.title)
+            event.ignore()
+            return
+        if task and task.stoppable:
+            answer = QtWidgets.QMessageBox.question(
+                self, "Stop the download?", "The download is still running. Stop it and close?")
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.stop_task()
+        self.queue.clear()
+        if self.proc:
+            self.proc.finished.disconnect()
+            self.proc.errorOccurred.disconnect()
+            self.proc.kill()
+            self.proc.waitForFinished(2000)
+        event.accept()
+
+    # ---------------------------------------------------------------- actions
+    def refresh(self, check_updates=False):
+        """Read everything again that needs no password."""
+        self.read_facts()
+        tasks = [
+            Task("entry", "Reading the boot entry", [self.script("eac-entry"), "show"], self._entry_done, quiet=True),
+            Task("check", "Checking", [self.script("eac-check")], self._check_done, quiet=True),
+        ]
+        if check_updates:
+            tasks.append(self._list_task())
+        self.enqueue(*tasks)
+
+    def _list_task(self):
+        return Task("list", "Checking for updates", [self.script("fetch-cachyos-eac"), "--list"], self._list_done)
+
+    def _entry_done(self, code, text, task):
+        self.entry = parse_entry(text)
+        if not self.entry["number"]:
+            self.entry["error"] = last_error(text)
+
+    def _check_done(self, code, text, task):
+        sections = parse_check(text)
+        if sections:
+            self.checks = sections
+            self.checks_full = task.root
+        elif self.checks is None:
+            self.checks = []
+
+    def _list_done(self, code, text, task):
+        offer = parse_list(text)
+        if offer["offered"]:
+            self.offer, self.offer_error = offer, ""
+            self.offer_time = datetime.datetime.now().strftime("%H:%M")
+        else:
+            self.offer, self.offer_error = None, last_error(text)
+        self.read_facts()
+
+    def start(self, *tasks):
+        """Begin something the user asked for."""
+        self.notice = None
+        self.enqueue(*tasks)
+
+    def do_list(self):
+        self.start(self._list_task())
+
+    def do_refresh(self):
+        self.notice = None
+        self.refresh()
+
+    def do_download(self):
+        self.start(Task("download", "Downloading and checking", [self.script("fetch-cachyos-eac")],
+                        self._download_done, stoppable=True))
+
+    def _download_done(self, code, text, task):
+        self.read_facts()
+        if task.stopped:
+            self.notice = ("info", "Download stopped", "Nothing on the system was changed. Press step 2 to start again.")
+        elif code == 3:
+            self.notice = ("warn", "Not downloaded: the NVIDIA versions differ",
+                           "CachyOS's kernel is built for another NVIDIA driver version than Gentoo has, so it "
+                           "cannot be used. Your current files were left as they are. The output on the right "
+                           "has the versions.")
+        elif code != 0:
+            self.notice = ("error", "The download did not finish", last_error(text) + " Nothing on the system "
+                           "was changed. Press step 2 to try again.")
+        else:
+            offer = parse_list(text)
+            if offer["offered"]:
+                self.offer, self.offer_error = offer, ""
+                self.offer_time = datetime.datetime.now().strftime("%H:%M")
+
+    def do_install(self, previous=False):
+        f = self.facts
+        staging = SCRIPTS / ("staging.previous" if previous else "staging")
+        version = f["previous"] if previous else f["staged"]
+        if not version:
+            return
+        if version == f["installed"]:
+            question = ("Install EAC kernel %s again?\n\nThis puts every file of the Fortnite boot back and "
+                        "rebuilds its start-up image." % short(version))
+        else:
+            question = ("Install EAC kernel %s?\n\nIt replaces %s as the kernel of the Fortnite boot."
+                        % (short(version), short(f["installed"]) if f["installed"] else "nothing"))
+        question += ("\n\nGRUB, your own kernels and the boot order are not touched. It takes about a minute. "
+                     "You are asked for the administrator password next.")
+        if QtWidgets.QMessageBox.question(self, "Install", question) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        env = {"EAC_STAGING": str(staging)} if previous else {}
+        self.start(Task("install", "Installing %s" % short(version), [self.script("install-eac-boot")],
+                        self._install_done, root=True, env=env))
+
+    def _install_done(self, code, text, task):
+        if code != 0:
+            self.read_facts()
+            self.notice = ("error", "The installation did not finish",
+                           last_error(text) + " Your normal Gentoo boot is not affected. Put the cause right and "
+                           "press step 3 again: it starts from the beginning and completes a half-done installation.")
+            return
+        self.refresh()
+
+    def do_preview(self):
+        self.start(Task("preview", "Previewing the installation", [self.script("install-eac-boot"), "--dry-run"],
+                        self._preview_done))
+
+    def _preview_done(self, code, text, task):
+        if code != 0:
+            self.notice = ("error", "The installation would stop", last_error(text))
+
+    def do_full_check(self):
+        self.read_facts()
+        self.start(Task("fullcheck", "Full check", [self.script("eac-check")], self._check_done, root=True))
+
+    def do_reboot(self):
+        question = ("Restart the computer into Gentoo EAC now?\n\nSave your work first: open programs are closed. "
+                    "The restart begins five seconds after you enter the password and cannot be stopped from here.\n\n")
+        if self.entry.get("first"):
+            question += ("Gentoo EAC is first in your boot order, so later starts use it as well. For your normal "
+                         "Gentoo, choose it in the firmware's boot menu at start-up.")
+        else:
+            question += ("Only this one start is set to the Fortnite boot. Later starts follow the boot order "
+                         "(%s) again." % (self.entry.get("order") or "unknown"))
+        if QtWidgets.QMessageBox.question(self, "Restart", question) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self.start(Task("reboot", "Restarting into Gentoo EAC", [self.script("eac-entry"), "reboot"],
+                        self._reboot_done, root=True))
+
+    def _reboot_done(self, code, text, task):
+        if code != 0:
+            self.notice = ("error", "The restart did not start", last_error(text))
+
+    def do_whatif(self):
+        version, accepted = QtWidgets.QInputDialog.getText(
+            self, "Another NVIDIA driver version",
+            "Which x11-drivers/nvidia-drivers version are you thinking of installing on Gentoo?\n"
+            "For example 620.85.02. Nothing is changed; CachyOS's kernel is only compared with it.")
+        version = version.strip()
+        if not accepted or not version:
+            return
+        if not re.fullmatch(r"\d+(\.\d+){1,3}", version):
+            self.notice = ("error", "That is not a driver version", "Use numbers and dots, for example 620.85.02.")
+            self.update_ui()
+            return
+        self.start(Task("whatif", "Comparing with NVIDIA %s" % version, [self.script("fetch-cachyos-eac"), "--list"],
+                        lambda code, text, task: self._whatif_done(code, text, version),
+                        env={"EAC_NVIDIA_VERSION": version}))
+
+    def _whatif_done(self, code, text, version):
+        offer = parse_list(text)
+        if not offer["offered"]:
+            self.notice = ("error", "Could not compare", last_error(text))
+        elif offer["nvidia_needed"] == version:
+            self.notice = ("ok", "NVIDIA %s would fit" % version,
+                           "CachyOS's kernel %s is built for exactly that version. Raise the driver on Gentoo and "
+                           "install that kernel here together, never one alone." % short(offer["offered"]))
+        else:
+            self.notice = ("warn", "NVIDIA %s would not fit" % version,
+                           "CachyOS's kernel %s is built for %s. With driver %s on Gentoo, the Fortnite boot "
+                           "would have no working graphics." % (short(offer["offered"]),
+                                                                offer["nvidia_needed"] or "an unknown version", version))
+
+    def open_logs(self):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(LOG_DIR)))
+
+
+# ------------------------------------------------------------------- launcher
+def launcher_file():
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return data / "applications" / "gentoo-eac.desktop"
+
+
+def install_launcher():
+    program = os.path.realpath(__file__).replace("%", "%%")
+    quoted = '"' + re.sub(r'(["`$\\])', r"\\\\\1", program) + '"'
+    target = launcher_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "[Desktop Entry]\nType=Application\nName=Gentoo EAC\n"
+        "Comment=Keep the Easy Anti-Cheat boot for Fortnite up to date\n"
+        "Exec=%s\nIcon=system-software-update\nTerminal=false\nCategories=System;\n" % quoted)
+    print("Added \"Gentoo EAC\" to the application menu: %s" % target)
+    print("It starts %s, so run this again if you move the folder." % os.path.realpath(__file__))
+
+
+def main():
+    arguments = sys.argv[1:]
+    if arguments in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if arguments == ["--install-launcher"]:
+        install_launcher()
+        return 0
+    if arguments == ["--remove-launcher"]:
+        launcher_file().unlink(missing_ok=True)
+        print("Removed %s" % launcher_file())
+        return 0
+    if arguments:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    if os.geteuid() == 0:
+        print("Start eac-gui as your normal user, not with sudo. It asks for the password when it needs it.",
+              file=sys.stderr)
+        return 1
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("eac-gui")
+    app.setApplicationDisplayName("Gentoo EAC")
+    QtGui.QGuiApplication.setDesktopFileName("gentoo-eac")
+    app.setWindowIcon(QtGui.QIcon.fromTheme("system-software-update"))
+    window = Window()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

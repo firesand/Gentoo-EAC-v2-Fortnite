@@ -278,6 +278,22 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
 - **Firmware updates:** a firmware (BIOS) update can reset the Secure Boot keys and the boot entries. Repair as above to get the entry back, then repeat step 6 without `sbctl create-keys`, since your keys still exist in `/var/lib/sbctl`.
 - **Epic updates its service or changes its requirements:** `sudo ./eac-boot/eac-check` shows the state of the machine. `eac-openrc/README.md` lists the `systemctl` calls the adapter knows; an update of Epic's service may make others, and they are recorded in the system log under the tag `eac-openrc-systemctl`.
 
+### A window for these steps (optional)
+
+`gui/eac-gui` shows the state of the Fortnite boot in one window and starts the same scripts for you:
+
+```bash
+./gui/eac-gui
+```
+
+- **What it shows:** the EAC kernel that is running, installed, downloaded and offered by CachyOS; the NVIDIA driver version each of them belongs to; the firmware boot entry and the boot order; and the report of `eac-check`. A line at the top says which step comes next, or why an update has to wait.
+- **What the buttons do:** check for updates (`fetch-cachyos-eac --list`), download (`fetch-cachyos-eac`), install or repair (`install-eac-boot`), restart into Gentoo EAC (`eac-entry reboot`) and the full check (`eac-check`). The **More** menu has the preview (`--dry-run`), going back to the previous kernel, and the test of another NVIDIA driver version. The output of each command is shown and also kept in `~/.local/state/eac-gui/`.
+- **Passwords:** it runs as your normal user. Opening it and checking for updates ask for nothing. Install, restart and the full check are started through `pkexec`, which asks for the administrator password each time; that needs `sys-auth/polkit` and a running polkit agent, which KDE Plasma and GNOME have.
+- **What it needs:** `dev-python/pyqt6` or `dev-python/pyside`, with the `gui` and `widgets` USE flags.
+- **Application menu:** `./gui/eac-gui --install-launcher` adds it as "Gentoo EAC", and `--remove-launcher` takes it out again.
+
+It does nothing that the scripts do not do, and every command in this section keeps working without it.
+
 ## When something goes wrong
 
 | What you see | What to do |
@@ -338,6 +354,8 @@ One machine, on 2026-12-04:
 What was observed there: `eac-check` reported all checks passed with Secure Boot on; Epic's `verify-installation` returned exit code 0 through the adapter; the launcher's own anti-cheat readiness check reported nothing failing; Fortnite started, ran, and the session ended with exit code 0.
 
 Not tested: AMD or Intel graphics, a systemd-based Gentoo, other boot loaders or EFI partition layouts, other board vendors, an update of Epic's service, and tournaments (which Epic says are not supported on Linux). The tested installation of Epic's service used an earlier version of the `systemctl` stand-in, which was corrected afterwards; a fresh installation with the current version has not been run from start to finish. The steps under "Removing it" have not been run at all, including Epic's own uninstall through the stand-in.
+
+The window (`gui/eac-gui`) was added on 2026-12-08. Every button was exercised against stand-in scripts, with PyQt6 and with PySide6. On the tested machine, in Plasma 6 on Wayland, the window was then used for a real update from 7.3.7-2 to 7.3.7-3: check, download, and install with the password prompt. After a restart into 7.3.7-3, its full check reported all checks passed with Secure Boot on, and Fortnite ran on that kernel. The restart button itself has not been used.
 
 ## Credits and sources
 

@@ -280,6 +280,22 @@ Berkas di `/etc` menggantikan aturan bawaan paket xpadneo, sehingga perubahan pa
 - **Pembaruan *firmware*:** pembaruan *firmware* (BIOS) dapat mengembalikan kunci Secure Boot dan entri *boot* ke keadaan awal. Lakukan perbaikan seperti di atas untuk mendapatkan kembali entrinya, lalu ulangi langkah 6 tanpa `sbctl create-keys`, sebab kunci Anda masih tersimpan di `/var/lib/sbctl`.
 - **Epic memperbarui layanannya atau mengubah persyaratannya:** `sudo ./eac-boot/eac-check` menampilkan keadaan komputer. Berkas `eac-openrc/README.md` memuat daftar panggilan `systemctl` yang dikenali adaptor; pembaruan layanan Epic mungkin melakukan panggilan lain, dan panggilan itu tercatat pada log sistem dengan label `eac-openrc-systemctl`.
 
+### Jendela untuk Langkah-Langkah Ini (Opsional)
+
+`gui/eac-gui` menampilkan keadaan *boot* Fortnite dalam satu jendela dan menjalankan skrip yang sama untuk Anda:
+
+```bash
+./gui/eac-gui
+```
+
+- **Yang ditampilkan:** kernel EAC yang sedang berjalan, yang terpasang, yang sudah diunduh, dan yang ditawarkan CachyOS; versi pengandar NVIDIA untuk tiap-tiap kernel itu; entri *boot* pada *firmware* dan urutan *boot*; serta laporan `eac-check`. Baris di bagian atas menyebutkan langkah berikutnya, atau alasan suatu pembaruan harus ditunda.
+- **Fungsi tombol:** memeriksa pembaruan (`fetch-cachyos-eac --list`), mengunduh (`fetch-cachyos-eac`), memasang atau memperbaiki (`install-eac-boot`), memulai ulang komputer ke Gentoo EAC (`eac-entry reboot`), dan pemeriksaan lengkap (`eac-check`). Menu **More** berisi pratinjau (`--dry-run`), kembali ke kernel sebelumnya, dan pengujian versi pengandar NVIDIA yang lain. Keluaran setiap perintah ditampilkan dan juga disimpan di `~/.local/state/eac-gui/`.
+- **Kata sandi:** program ini berjalan sebagai pengguna biasa. Membukanya dan memeriksa pembaruan tidak meminta apa pun. Pemasangan, mulai ulang, dan pemeriksaan lengkap dijalankan melalui `pkexec`, yang setiap kali meminta kata sandi administrator; untuk itu diperlukan `sys-auth/polkit` dan agen polkit yang sedang berjalan, yang sudah tersedia pada KDE Plasma dan GNOME.
+- **Yang diperlukan:** `dev-python/pyqt6` atau `dev-python/pyside`, dengan *flag* USE `gui` dan `widgets`.
+- **Menu aplikasi:** `./gui/eac-gui --install-launcher` menambahkannya dengan nama "Gentoo EAC", dan `--remove-launcher` menghapusnya kembali.
+
+Program ini tidak melakukan apa pun di luar yang dilakukan skrip, dan semua perintah pada bagian ini tetap dapat digunakan tanpa program tersebut. Teks pada jendelanya berbahasa Inggris.
+
 ## Jika Terjadi Masalah
 
 | Yang terlihat | Yang perlu dilakukan |
@@ -340,6 +356,8 @@ Satu komputer, pada 4 Desember 2026:
 Hasil yang teramati pada komputer tersebut: `eac-check` melaporkan semua pemeriksaan lulus dengan Secure Boot aktif; `verify-installation` milik Epic mengembalikan kode keluar 0 melalui adaptor; pemeriksaan kesiapan *anti-cheat* pada peluncur tidak melaporkan kegagalan; Fortnite dapat dimulai dan berjalan, dan sesinya berakhir dengan kode keluar 0.
 
 Belum diuji: kartu grafis AMD atau Intel, Gentoo berbasis systemd, pemuat *boot* atau susunan partisi EFI lain, papan induk dari produsen lain, pembaruan layanan Epic, dan turnamen (yang menurut Epic tidak didukung di Linux). Pemasangan layanan Epic yang diuji menggunakan versi awal pengganti `systemctl`, yang kemudian diperbaiki; pemasangan baru dengan versi terkini belum dijalankan dari awal sampai akhir. Langkah-langkah pada bagian "Menghapus Pemasangan" belum pernah dijalankan sama sekali, termasuk penghapusan oleh program Epic sendiri melalui pengganti tersebut.
+
+Jendela (`gui/eac-gui`) ditambahkan pada 2026-12-08. Setiap tombol diuji dengan skrip pengganti, baik dengan PyQt6 maupun PySide6. Pada komputer yang diuji, di Plasma 6 dengan Wayland, jendela itu kemudian digunakan untuk pembaruan yang sesungguhnya dari 7.3.7-2 ke 7.3.7-3: pemeriksaan, pengunduhan, dan pemasangan dengan permintaan kata sandi. Setelah komputer dimulai ulang ke 7.3.7-3, pemeriksaan lengkap dari jendela itu melaporkan semua pemeriksaan lulus dengan Secure Boot aktif, dan Fortnite berjalan pada kernel tersebut. Tombol mulai ulang sendiri belum pernah digunakan.
 
 ## Penghargaan dan Sumber
 
