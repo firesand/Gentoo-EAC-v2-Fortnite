@@ -24,10 +24,10 @@ The two stand-ins are kept off the normal `PATH` on purpose. They are offered on
 
 Read on 2026-12-04 from the text inside `easyanticheat_eos_setup` version 0.1.7, without running it:
 
-- **Library:** `libsystemd.so.0`, of which it uses three functions (`sd_listen_fds`, `sd_notify` and a socket check). This system has no such library. elogind's library provides all three under the same version tags, so `install.sh` links it into `/usr/local/libexec/eac-openrc/lib/`, a folder used for Epic's programs only.
+- **Library:** `libsystemd.so.0`, of which it uses three functions (`sd_listen_fds`, `sd_notify` and a socket check). This system has no such library. elogind's library provides all three under the same version tags, so `install.sh` links it into `/usr/local/libexec/eac-openrc/lib/`, a folder used for Epic's programs only. On a system without elogind the library has to come from elsewhere: a package that installs `libsystemd.so.0` for the whole system, in which case `install.sh` makes no link, or a copy placed in that folder. The main README names a package under "What you need".
 - **Unit files:** socket `ListenSequentialPacket=@easyanticheat_eos`; service `ExecStart=/usr/local/bin/easyanticheat_eos`, `Type=notify`, `NotifyAccess=main`, `NonBlocking=yes`, `Environment="EAC_MODE_SERVICE=1"`, `TimeoutStartSec=10`, start limit 20 in 10 seconds. The adapter's defaults match these.
 - **Commands:** `systemctl --version`, `daemon-reload`, `stop easyanticheat_eos.*`, `enable`, `is-enabled`, and one use of `systemd-run`.
-- **Authorization:** each user who plays needs a file named after their user ID in `/var/lib/easyanticheat_eos/authorizedusers/`. Epic's setup program writes it for the user who runs it through `sudo`.
+- **Authorization:** each user who plays needs a file named after their user ID in `/var/lib/easyanticheat_eos/authorizedusers/`. Epic's setup program writes it for the user who runs it through `sudo` or `pkexec`, or for the user named with `--uid=`. It knows no other way to find the user, so through `doas` it needs `--uid=`.
 
 ## What is tested and what is not
 
@@ -52,7 +52,8 @@ Not tested yet:
 
 | What you see | Where to look |
 |---|---|
-| "error while loading shared libraries: libsystemd.so.0" | The program was started without `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib` |
+| "error while loading shared libraries: libsystemd.so.0" | The program was started without `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib`, or that folder is empty and no package provides the library |
+| "Unable to infer UID from pkexec/sudo" | Epic's setup program was started through `doas` or in a root shell. Add `--uid=` and your user's number to the end of its command |
 | The game says the anti-cheat service is missing or unavailable | `/var/log/easyanticheat_eos.log`. Each game start should log "a client connected" |
 | Log says "did not report ready" or "before it reported ready" | Lines from Epic's service are in the same log |
 | Log says the socket "is already in use" | An earlier copy is still running: `sudo rc-service easyanticheat_eos stop`, then `sudo pkill -f '^/usr/local/bin/easyanticheat_eos'` |

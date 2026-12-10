@@ -15,7 +15,12 @@
 #   /boot/bzImage-9999-eac-<kernel>-cachyos-eac   a copy of the signed kernel, so that kernel
 #                                              clean-up tools leave the EAC kernel alone
 #   /etc/xdg/eclean-kernel.rc                  only if eclean-kernel is installed and has no such file
+#   (neither of these two where the EFI partition holds unified kernel images or
+#   boot entries other than the EAC one; see "kernel clean-up tools" below)
 # What it never touches: GRUB, your Gentoo kernels, the boot order, Secure Boot keys.
+#
+# <ESP> is the EFI system partition: EAC_ESP if that is set, else the one used by
+# the last installation, else the first of /boot/efi, /efi and /boot that is one.
 #
 # Run it again after every new fetch-cachyos-eac; it replaces the previous EAC kernel.
 set -euo pipefail
@@ -23,7 +28,8 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # Kernel options Easy Anti-Cheat checks for, as listed by CachyOS for its EAC kernel.
 EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
-ESP=${EAC_ESP:-/boot/efi}
+ESP=${EAC_ESP:-}
+STATE=/var/lib/eac-gentoo/state
 LABEL=${EAC_LABEL:-Gentoo EAC}
 LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
 MIN_FREE_KB=400000
@@ -44,6 +50,16 @@ esac
 run() {
     echo "    + $*"
     if [ "$dry" -eq 0 ]; then "$@"; fi
+}
+# Like run, for steps the Fortnite boot does not depend on: a failure is
+# reported and the installation goes on.
+soft_failures=0
+try() {
+    echo "    + $*"
+    if [ "$dry" -eq 0 ] && ! "$@"; then
+        note "Warning: that step failed. The Fortnite boot does not depend on it, so the installation goes on."
+        soft_failures=$((soft_failures + 1))
+    fi
 }
 
 if [ "$dry" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
@@ -110,6 +126,17 @@ fi
 
 # ---------------------------------------------------------- where it will go
 say "Checking the EFI system partition"
+is_esp() {
+    [ "$(findmnt -no TARGET --target "$1" 2>/dev/null)" = "$1" ] \
+        && [ "$(findmnt -no FSTYPE --target "$1" 2>/dev/null)" = vfat ]
+}
+if [ -z "$ESP" ]; then
+    recorded=$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null || true)
+    for candidate in "$recorded" /boot/efi /efi /boot; do
+        if [ -n "$candidate" ] && is_esp "$candidate"; then ESP=$candidate; break; fi
+    done
+    [ -n "$ESP" ] || die "No EFI system partition is mounted at /boot/efi, /efi or /boot. Mount it, or name its mount point with EAC_ESP=/your/path (after sudo, not in front of it)."
+fi
 [ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" = "$ESP" ] || die "$ESP is not a mount point."
 [ "$(findmnt -no FSTYPE "$ESP")" = vfat ] || die "$ESP is not a FAT file system."
 esp_dev=$(findmnt -no SOURCE "$ESP")
@@ -120,6 +147,9 @@ free_kb=$(df -Pk "$ESP" | awk 'NR == 2 { print $4 }')
 read_only=0
 if findmnt -no OPTIONS "$ESP" | tr ',' '\n' | grep -qx ro; then read_only=1; fi
 note "$ESP is $esp_dev (disk $disk, partition $part), $((free_kb / 1024)) MB free, mounted $([ $read_only -eq 1 ] && echo read-only || echo read-write)"
+if [ "$dry" -eq 1 ] && [ ! -r "$ESP" ]; then
+    note "This user cannot look inside $ESP; where a step depends on what is there, the run with sudo may differ."
+fi
 dest=$ESP/EFI/cachyos-eac
 
 # ------------------------------------------------------- kernel command line
@@ -170,7 +200,14 @@ run depmod "$krel"
 say "Building the initramfs with dracut"
 run install -d /var/lib/eac-gentoo
 initramfs=/var/lib/eac-gentoo/initramfs-$krel.img
-run dracut --force --kver "$krel" "$initramfs"
+# --no-uefi: where dracut is set up to build unified kernel images (uefi="yes"
+# in its settings), it would write one here too. The boot entry needs a plain
+# initramfs; given a unified kernel image, the kernel stops with "unable to
+# mount root fs".
+run dracut --force --no-uefi --kver "$krel" "$initramfs"
+if [ "$dry" -eq 0 ] && [ "$(od -An -tx1 -N2 "$initramfs" | tr -d ' \n')" = 4d5a ]; then
+    die "dracut wrote an EFI program (a unified kernel image) to $initramfs, not an initramfs. Nothing was copied to $ESP."
+fi
 
 say "Copying the boot files to $dest"
 if [ "$read_only" -eq 1 ]; then
@@ -204,43 +241,85 @@ if [ "$dry" -eq 0 ]; then
 fi
 
 # ------------------------------------------------ kernel clean-up tools
-# eclean-kernel looks in /boot and /lib/modules. Without the steps below two
-# things go wrong:
+# eclean-kernel reads the kernels in one of two layouts, and removes module
+# folders whose kernel it does not find, except those of the running kernel.
+#
+# Kernels in /boot, or in EFI/<distribution> on the EFI partition (its "std"
+# layout). Without the steps below two things go wrong:
 #  - the "loader" folder on the EFI partition makes it choose its Boot Loader
 #    Specification layout, in which it finds none of the Gentoo kernels and aborts;
 #  - in its standard layout it takes the EAC kernel's modules for leftovers,
 #    because that kernel's image is not in /boot, and removes them.
-# So a copy of the signed kernel is kept in /boot under a name that GRUB does not
-# pick up ("bzImage-") and that sorts as the newest version ("9999"). That makes
-# the EAC kernel a complete kernel which is never offered for removal. It counts
-# as one of the kernels that "eclean-kernel -n" keeps.
+# So it is kept on the standard layout, and a copy of the signed kernel is kept
+# in /boot under a name that GRUB does not pick up ("bzImage-") and that sorts
+# as the newest version ("9999"). That makes the EAC kernel a complete kernel
+# which is never offered for removal. It counts as one of the kernels that
+# "eclean-kernel -n" keeps.
+#
+# Unified kernel images in EFI/Linux, or boot entries other than the EAC one in
+# loader/entries: eclean-kernel chose the Boot Loader Specification layout
+# before this script added anything, and reads the kernels from there. On the
+# standard layout it would not see them, and with the copy in /boot it would
+# take their modules for leftovers. So here its settings are left alone and no
+# copy is kept in /boot. Nothing keeps it from removing the EAC kernel's modules
+# in that layout.
+#
+# None of this is needed to start the Fortnite boot, so a failure here does not
+# end the installation.
 say "Making kernel clean-up tools leave the EAC kernel alone"
+own_layout=""
+for dir in /boot/EFI /boot/efi /boot /efi; do   # where eclean-kernel looks
+    for found in "$dir"/EFI/Linux/*.efi "$dir"/loader/entries/*.conf; do
+        if [ -e "$found" ] && [ "${found##*/}" != gentoo-eac.conf ]; then own_layout=$found; break 2; fi
+    done
+done
 keep_image=/boot/bzImage-9999-eac-$krel
+eclean_layout=std
+if [ -n "$own_layout" ]; then
+    eclean_layout=bls
+    keep_image=""
+    note "Found $own_layout: a unified kernel image or a boot entry that is not the EAC one."
+    note "On such a system eclean-kernel reads the kernels from the EFI partition, so its settings"
+    note "are left alone and no kernel copy is kept in /boot. It then takes the EAC kernel's modules"
+    note "for leftovers, unless the EAC kernel is running. If that happens, run this script again."
+fi
 for old in /boot/bzImage-9999-eac-*-cachyos-eac /boot/initramfs-*-cachyos-eac.img \
            /var/lib/eac-gentoo/initramfs-*-cachyos-eac.img; do
     [ -e "$old" ] || continue
     if [ "$old" != "$keep_image" ] && [ "$old" != "$initramfs" ]; then
-        run rm -f -- "$old"
+        try rm -f -- "$old"
     fi
 done
-run install -m 0644 "$vmlinuz" "$keep_image"
 eclean_rc=/etc/xdg/eclean-kernel.rc
-if ! command -v eclean-kernel >/dev/null; then
-    note "eclean-kernel is not installed, so it needs no settings"
-elif [ ! -e "$eclean_rc" ]; then
-    echo "    + write $eclean_rc (-L std)"
-    if [ "$dry" -eq 0 ]; then
-        install -d /etc/xdg
-        printf '%s\n' \
-            '# added by install-eac-boot: keep eclean-kernel on the standard /boot layout.' \
-            '# The loader folder on the EFI partition would otherwise make it switch layouts and abort.' \
-            '-L std' > "$eclean_rc"
+eclean_rc_text='# added by install-eac-boot: keep eclean-kernel on the standard /boot layout.
+# The loader folder on the EFI partition would otherwise make it switch layouts and abort.
+-L std'
+if [ "$eclean_layout" = bls ]; then
+    if [ -e "$eclean_rc" ] && [ "$(cat "$eclean_rc")" = "$eclean_rc_text" ]; then
+        note "$eclean_rc was written by an earlier run of this script. It keeps eclean-kernel"
+        note "on the standard layout, where it does not see kernels on the EFI partition, so it is removed."
+        try rm -f -- "$eclean_rc"
+    elif grep -q -s -F 'added by install-eac-boot' "$eclean_rc"; then
+        note "Warning: $eclean_rc was written by an earlier run of this script and changed since."
+        note "Take the line \"-L std\" out of it: on the standard layout eclean-kernel does not see"
+        note "kernels on the EFI partition, and can take their modules for leftovers."
     fi
-elif grep -q -E -- '(^|[[:space:]])(-L|--layout)([[:space:]=]|$)' "$eclean_rc"; then
-    note "$eclean_rc already sets a layout and is left as it is"
 else
-    note "$eclean_rc exists without a layout setting. Add a line \"-L std\" to it,"
-    note "otherwise eclean-kernel aborts because of the loader folder on the EFI partition."
+    try install -m 0644 "$vmlinuz" "$keep_image"
+    if ! command -v eclean-kernel >/dev/null; then
+        note "eclean-kernel is not installed, so it needs no settings"
+    elif [ ! -e "$eclean_rc" ]; then
+        echo "    + write $eclean_rc (-L std)"
+        if [ "$dry" -eq 0 ] && ! { install -d /etc/xdg && printf '%s\n' "$eclean_rc_text" > "$eclean_rc"; }; then
+            note "Warning: that step failed. The Fortnite boot does not depend on it, so the installation goes on."
+            soft_failures=$((soft_failures + 1))
+        fi
+    elif grep -q -E -- '(^|[[:space:]])(-L|--layout)([[:space:]=]|$)' "$eclean_rc"; then
+        note "$eclean_rc already sets a layout and is left as it is"
+    else
+        note "$eclean_rc exists without a layout setting. Add a line \"-L std\" to it,"
+        note "otherwise eclean-kernel aborts because of the loader folder on the EFI partition."
+    fi
 fi
 
 say "Firmware boot entry"
@@ -257,11 +336,11 @@ run install -D -m 0644 "$ca" /usr/share/cachyos-eac/cachyos-eac-ca.crt
 run install -D -m 0644 "$ca_der" /usr/share/cachyos-eac/cachyos-eac-ca.der
 run install -D -m 0644 "$ca_sbctl" /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
 
-echo "    + write /var/lib/eac-gentoo/state"
+echo "    + write $STATE"
 if [ "$dry" -eq 0 ]; then
     install -d /var/lib/eac-gentoo
-    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\n' \
-        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" > /var/lib/eac-gentoo/state
+    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\nECLEAN_LAYOUT=%s\n' \
+        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" "$eclean_layout" > "$STATE"
 fi
 
 older=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -name '*-cachyos-eac' ! -name "$krel" -printf '%p ' 2>/dev/null || true)
@@ -290,4 +369,8 @@ else
         note "Firmware entry: ${number:-not found} \"$LABEL\". It is not in the boot order, so your normal boot loader still starts by default."
     fi
     note "Start it once with: sudo $here/eac-entry reboot"
+    if [ "$soft_failures" -gt 0 ]; then
+        note "Warning: $soft_failures step(s) for kernel clean-up tools failed; see the warnings above."
+        note "The Fortnite boot itself is installed. eac-check reports what is missing."
+    fi
 fi

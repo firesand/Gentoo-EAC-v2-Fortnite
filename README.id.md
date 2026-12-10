@@ -37,16 +37,18 @@ Initramfs dibuat secara lokal dengan dracut; initramfs bukan bagian dari rantai 
 - TPM 2.0 dan IOMMU (Intel VT-d atau AMD-Vi) yang diaktifkan pada *firmware*.
 - *Firmware* yang memungkinkan penghapusan kunci Secure Boot ("Setup Mode").
 - `sys-kernel/dracut` dan `sys-boot/efibootmgr`.
-- Partisi sistem EFI dengan ruang kosong 400 MB. Skrip mengandaikan partisi itu dikaitkan (*mount*) di `/boot/efi`; jika tidak, tambahkan `EAC_ESP=/lokasi/Anda` di depan perintah.
+- Partisi sistem EFI dengan ruang kosong 400 MB. Skrip `install-eac-boot` mencarinya di `/boot/efi`, `/efi`, dan `/boot`, menurut urutan itu, lalu menampilkan lokasi yang dipakainya. Jika partisi Anda dikaitkan (*mount*) di lokasi lain, sebutkan lokasinya: `sudo EAC_ESP=/lokasi/Anda ./eac-boot/install-eac-boot`. Pengaturan itu ditulis setelah `sudo`, sebab secara bawaan `sudo` tidak meneruskan pengaturan yang ditulis di depannya. Pemasangan berikutnya dan `eac-check` memakai partisi dari pemasangan terakhir.
 - Kartu grafis:
   - **AMD atau Intel:** tidak memerlukan tambahan apa pun. Jalur ini pada skrip belum pernah dijalankan pada perangkat keras nyata.
   - **NVIDIA, seri GTX 16 / RTX 20 atau yang lebih baru:** `x11-drivers/nvidia-drivers` harus sama persis dengan versi yang dipakai CachyOS untuk membangun modulnya. Skrip pengunduh menampilkan kedua versi tersebut.
   - **Kartu NVIDIA yang lebih lama**, yang memerlukan pengandar (*driver*) seri 580, tidak ditangani oleh skrip.
 - Sistem init:
-  - **OpenRC dengan elogind:** gunakan adaptor di `eac-openrc/`.
+  - **OpenRC:** gunakan adaptor di `eac-openrc/`. Program Epic juga memerlukan pustaka bernama `libsystemd.so.0`.
+    - **Dengan elogind:** tidak ada lagi yang diperlukan. Pemasang adaptor menautkan pustaka elogind dengan nama tersebut.
+    - **Tanpa elogind** (misalnya turnstile dengan seatd): pasang paket yang menyediakan pustaka itu tanpa systemd. Seorang pengguna melaporkan bahwa `libsystemd` dari [benzene-overlay](https://github.com/universebenzene/benzene-overlay) berfungsi ([isu #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1)); *overlay* itu menyebut `sys-libs/libsystemd` miliknya sebagai paket mandiri untuk keperluan tersebut. Hal ini belum dijalankan di sini.
   - **systemd:** adaptor tidak diperlukan. Hal ini belum diuji.
 
-Hanya susunan berikut yang pernah dijalankan: GRUB sebagai pemuat *boot* utama, dracut, OpenRC dengan elogind, dan papan induk ASUS. Jika systemd-boot sudah menjadi pengelola *boot* utama Anda, folder `loader/` pada partisi EFI dipakai bersama dengan entri yang dibuat di sini, dan skrip tidak menangani keadaan itu.
+Hanya susunan berikut yang pernah dijalankan di sini: GRUB sebagai pemuat *boot* utama, dracut, OpenRC dengan elogind, dan papan induk ASUS. Bagian "Yang Telah Diuji" juga memuat laporan seorang pengguna dari susunan yang berbeda. Jika systemd-boot sudah menjadi pengelola *boot* utama Anda, folder `loader/` pada partisi EFI dipakai bersama dengan entri yang dibuat di sini, dan skrip tidak menangani keadaan itu.
 
 ## Sebelum Memulai
 
@@ -70,7 +72,7 @@ cd Gentoo-EAC-v2-Fortnite
 
 Semua perintah dijalankan dari folder yang berisi berkas README ini.
 
-Pada **OpenRC**, pasang adaptor terlebih dahulu. Adaptor menyalin beberapa berkas dan menautkan pustaka elogind dengan nama yang diminta program Epic; adaptor tidak menjalankan apa pun.
+Pada **OpenRC**, pasang adaptor terlebih dahulu. Adaptor menyalin beberapa berkas dan, jika elogind terpasang, menautkan pustakanya dengan nama yang diminta program Epic; adaptor tidak menjalankan apa pun.
 
 ```bash
 sudo ./eac-openrc/install.sh
@@ -111,6 +113,14 @@ sudo tail -n 12 /var/log/easyanticheat_eos.log
 ```
 
 Hasil yang diharapkan adalah `exit code: 0`, dan pada log tertulis "a client connected", "service reported ready", serta "service ended".
+
+**Jika memakai `doas` sebagai pengganti `sudo`.** Program Epic hanya mengenali `sudo` dan `pkexec`. Jika dijalankan melalui `doas`, program berhenti dengan pesan "Unable to infer UID from pkexec/sudo". Sebutkan pengguna Anda dengan `--uid` di akhir perintah (dilaporkan pada [isu #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1), belum dijalankan di sini):
+
+```bash
+doas env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup install standalone --uid=$(id -u)
+```
+
+Skrip pada repositori ini hanya memeriksa apakah dirinya dijalankan sebagai *root*, sehingga `doas` juga dapat menjalankannya. Pengaturan seperti `EAC_ESP` kemudian ditulis setelah `env`: `doas env EAC_ESP=/lokasi/Anda ./eac-boot/install-eac-boot`.
 
 Pada **systemd**, lewati adaptor dan jalankan langsung `sudo ./epic/easyanticheat_eos_setup install standalone`.
 
@@ -156,9 +166,9 @@ Kemudian, jalankan pemasangannya.
 sudo ./eac-boot/install-eac-boot
 ```
 
-Skrip menyalin modul kernel EAC ke `/usr/lib/modules/`, membuat initramfs dengan dracut, menyalin pengelola *boot*, kernel, dan initramfs ke `EFI/cachyos-eac/` pada partisi EFI, serta membuat entri *firmware* bernama **Gentoo EAC** yang tidak dimasukkan ke dalam urutan *boot*. Opsi kernel pada entri itu adalah opsi Anda saat ini ditambah opsi yang diperiksa EAC. Skrip tidak mengubah pemuat *boot*, kernel, ataupun kunci apa pun milik Anda.
+Skrip menyalin modul kernel EAC ke `/usr/lib/modules/`, membuat initramfs dengan dracut (initramfs biasa, juga jika dracut diatur untuk membuat *unified kernel image*), menyalin pengelola *boot*, kernel, dan initramfs ke `EFI/cachyos-eac/` pada partisi EFI, serta membuat entri *firmware* bernama **Gentoo EAC** yang tidak dimasukkan ke dalam urutan *boot*. Opsi kernel pada entri itu adalah opsi Anda saat ini ditambah opsi yang diperiksa EAC. Skrip tidak mengubah pemuat *boot*, kernel, ataupun kunci apa pun milik Anda.
 
-Skrip juga menyimpan salinan kernel bertanda tangan di `/boot` dengan nama yang diabaikan GRUB, dan menulis berkas pengaturan kecil untuk `eclean-kernel` jika perkakas itu terpasang dan belum memiliki berkas pengaturan. Keduanya bertujuan agar perkakas pembersih kernel tidak mengusik kernel EAC; lihat bagian "Menjaga agar Tetap Berfungsi".
+Skrip juga menyimpan salinan kernel bertanda tangan di `/boot` dengan nama yang diabaikan GRUB, dan menulis berkas pengaturan kecil untuk `eclean-kernel` jika perkakas itu terpasang dan belum memiliki berkas pengaturan. Keduanya bertujuan agar perkakas pembersih kernel tidak mengusik kernel EAC. Skrip tidak melakukan keduanya jika partisi EFI berisi *unified kernel image* atau entri *boot* selain entri EAC; lihat bagian "Menjaga agar Tetap Berfungsi".
 
 ## Langkah 5: Penyalaan Pertama, Secure Boot Masih Nonaktif
 
@@ -277,6 +287,7 @@ Berkas di `/etc` menggantikan aturan bawaan paket xpadneo, sehingga perubahan pa
 - **Kembali ke versi sebelumnya:** ketika versi kernel yang berbeda dibongkar, berkas sebelumnya disimpan di `eac-boot/staging.previous`. Perintah `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` memasangnya kembali.
 - **Perbaikan:** `sudo ./eac-boot/install-eac-boot` mengembalikan semua berkas *boot* Fortnite dari folder ini, jadi simpanlah folder ini. Jalankan juga perintah itu setelah Anda mengubah opsi kernel atau sistem berkas *root*, karena entri *boot* merupakan salinan yang dibuat pada saat pemasangan.
 - **Perkakas pembersih kernel:** berkas kernel EAC berada di partisi EFI, bukan di `/boot`, sehingga `eclean-kernel` akan menganggap modulnya sebagai sisa, dan folder `loader` pada partisi EFI membuat perkakas itu berhenti dengan galat. Skrip `install-eac-boot` mencegah keduanya: skrip menyimpan salinan kernel bertanda tangan sebagai `/boot/bzImage-9999-eac-<versi>`, dan menulis `/etc/xdg/eclean-kernel.rc` berisi `-L std` jika `eclean-kernel` terpasang dan belum memiliki berkas pengaturan. Dengan demikian, kernel EAC dihitung sebagai salah satu kernel yang dipertahankan `eclean-kernel -n`, jadi naikkan angka itu satu tingkat. Pada komputer yang diuji, `eclean-kernel --pretend` kemudian hanya menampilkan kernel Gentoo lama; pembersihan yang sesungguhnya belum pernah dijalankan. Skrip `eac-check` melaporkan apakah perlindungan itu sudah terpasang dan apakah modulnya masih ada.
+- **Perkakas pembersih kernel, jika kernel Anda sendiri berupa *unified kernel image*:** jika partisi EFI berisi *unified kernel image* di `EFI/Linux`, atau entri *boot* selain entri EAC di `loader/entries`, `eclean-kernel` sudah membaca kernel dari sana. Dengan `-L std` dan salinan di `/boot`, perkakas itu tidak lagi melihat kernel tersebut dan akan menganggap modulnya sebagai sisa, sehingga `install-eac-boot` tidak mengubah pengaturannya dan tidak menyimpan salinan di `/boot`. Pada sistem seperti itu, tidak ada yang melindungi modul kernel EAC: `eclean-kernel` menghapusnya kecuali jika kernel EAC sedang berjalan, dan `sudo ./eac-boot/install-eac-boot` mengembalikannya. Keadaan ini hanya dicoba dengan `eclean-kernel --pretend` pada folder uji, bukan pada sistem yang sesungguhnya.
 - **Pembaruan *firmware*:** pembaruan *firmware* (BIOS) dapat mengembalikan kunci Secure Boot dan entri *boot* ke keadaan awal. Lakukan perbaikan seperti di atas untuk mendapatkan kembali entrinya, lalu ulangi langkah 6 tanpa `sbctl create-keys`, sebab kunci Anda masih tersimpan di `/var/lib/sbctl`.
 - **Epic memperbarui layanannya atau mengubah persyaratannya:** `sudo ./eac-boot/eac-check` menampilkan keadaan komputer. Berkas `eac-openrc/README.md` memuat daftar panggilan `systemctl` yang dikenali adaptor; pembaruan layanan Epic mungkin melakukan panggilan lain, dan panggilan itu tercatat pada log sistem dengan label `eac-openrc-systemctl`.
 
@@ -305,6 +316,8 @@ Program ini tidak melakukan apa pun di luar yang dilakukan skrip, dan semua peri
 | Penyiapan Epic: "error while loading shared libraries: libsystemd.so.0" | Program dijalankan tanpa `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib` |
 | `verify-installation` berakhir dengan kode 9 dan pesan "The service did not answer" | Adaptor tidak berjalan: `sudo rc-service easyanticheat_eos start` |
 | `verify-installation` berakhir dengan kode 22 | Pengguna Anda belum diberi izin. Jalankan kembali penyiapan Epic melalui `sudo` dari akun Anda sendiri |
+| Penyiapan Epic: "Unable to infer UID from pkexec/sudo" | Program dijalankan melalui `doas` atau dari *shell* *root*. Tambahkan `--uid=` beserta nomor pengguna Anda di akhir perintah; lihat akhir langkah 1 |
+| Gentoo EAC berhenti saat dinyalakan dengan pesan "VFS: Unable to mount root fs on unknown-block(0,0)" | Salah satu penyebabnya: initramfs pada partisi EFI berupa *unified kernel image*, yang dibuat dracut jika pengaturannya memuat `uefi="yes"`. Jalankan kembali `install-eac-boot`; skrip itu kini meminta dracut membuat initramfs biasa |
 | "Secure Boot Violation" saat menjalankan Gentoo biasa | Wajar jika Secure Boot aktif dan pemuat *boot* tidak ditandatangani. Nonaktifkan Secure Boot |
 | "Secure Boot Violation" saat menjalankan Gentoo EAC | Kunci tidak didaftarkan sesuai dengan petunjuk. Hapus kunci dan ulangi langkah 6 |
 | `eac-check`: modul NVIDIA tidak dimuat | Jalankan `sudo dmesg \| grep -i -E 'nvidia\|module verification'` pada *boot* EAC; pastikan versi pengandar sama |
@@ -360,6 +373,12 @@ Hasil yang teramati pada komputer tersebut: `eac-check` melaporkan semua pemerik
 Belum diuji: kartu grafis AMD atau Intel, Gentoo berbasis systemd, pemuat *boot* atau susunan partisi EFI lain, papan induk dari produsen lain, pembaruan layanan Epic, dan turnamen (yang menurut Epic tidak didukung di Linux). Pemasangan layanan Epic yang diuji menggunakan versi awal pengganti `systemctl`, yang kemudian diperbaiki; pemasangan baru dengan versi terkini belum dijalankan dari awal sampai akhir. Langkah-langkah pada bagian "Menghapus Pemasangan" belum pernah dijalankan sama sekali, termasuk penghapusan oleh program Epic sendiri melalui pengganti tersebut.
 
 Jendela (`gui/eac-gui`) ditambahkan pada 2026-12-08. Setiap tombol diuji dengan skrip pengganti, baik dengan PyQt6 maupun PySide6. Pada komputer yang diuji, di Plasma 6 dengan Wayland, jendela itu kemudian digunakan untuk pembaruan yang sesungguhnya dari 7.3.7-2 ke 7.3.7-3: pemeriksaan, pengunduhan, dan pemasangan dengan permintaan kata sandi. Setelah komputer dimulai ulang ke 7.3.7-3, pemeriksaan lengkap dari jendela itu melaporkan semua pemeriksaan lulus dengan Secure Boot aktif, dan Fortnite berjalan pada kernel tersebut. Tombol mulai ulang sendiri belum pernah digunakan.
+
+### Laporan Seorang Pengguna
+
+Semua hal berikut belum dijalankan di sini. Pada [isu #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1), seorang pengguna melaporkan pada 10 Desember 2026 bahwa Fortnite berjalan pada Gentoo dengan susunan yang berbeda: OpenRC tanpa elogind (turnstile dan seatd), dengan `libsystemd` dari benzene-overlay; `doas` sebagai pengganti `sudo`; partisi EFI di `/efi`; dan dracut yang diatur untuk membuat *unified kernel image*. Di sana `eac-check` lulus dengan Secure Boot aktif, kecuali pemeriksaan untuk perkakas pembersih kernel. Gim dipasang dengan Epic Games Launcher, lalu juga dijalankan dari Faugus Launcher.
+
+Tiga perubahan pada `install-eac-boot` dibuat berdasarkan laporan itu pada 11 Desember 2026: skrip meminta dracut membuat initramfs biasa, menemukan sendiri partisi EFI di `/efi` atau `/boot`, dan tidak lagi memaksa `eclean-kernel` memakai susunan standar jika partisi EFI berisi *unified kernel image*. Yang diperiksa pada komputer yang diuji: `--dry-run` menampilkan langkah yang sama seperti sebelumnya, kecuali opsi dracut yang baru; dracut, yang dijalankan secara manual dengan `uefi="yes"` pada pengaturannya, menghasilkan *unified kernel image* dengan perintah lama dan initramfs biasa dengan perintah baru; pencarian partisi EFI dicoba dengan pengganti `findmnt`; dan penanganan `eclean-kernel` dicoba dengan `eclean-kernel --pretend` pada folder uji. Pemasangan yang sesungguhnya dengan skrip yang telah diubah belum pernah dijalankan pada komputer mana pun.
 
 ## Penghargaan dan Sumber
 

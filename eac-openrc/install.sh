@@ -36,7 +36,8 @@ fi
 # Epic's setup program and service need libsystemd.so.0 to start at all. They use
 # three functions from it, all of which elogind's library provides under the same
 # version tags (checked 2026-12-04). The link lives in a private folder that is
-# used for Epic's programs only.
+# used for Epic's programs only. A system without elogind needs the library from
+# elsewhere: a package that installs it system-wide, or a copy in that folder.
 if ldconfig -p 2>/dev/null | grep -q 'libsystemd\.so\.0'; then
     echo "This system has its own libsystemd.so.0; no link needed."
 elif [ -e "$base/lib/libsystemd.so.0" ]; then
@@ -46,7 +47,8 @@ elif [ -e "$elogind" ]; then
     echo "Linked $base/lib/libsystemd.so.0 -> $elogind"
 else
     echo "Warning: neither libsystemd.so.0 nor $elogind exists. Epic's programs will not start" >&2
-    echo "until a libsystemd.so.0 is placed in $base/lib." >&2
+    echo "until a package provides libsystemd.so.0 or a copy is placed in $base/lib." >&2
+    echo "See \"What you need\" in the main README for a system without elogind." >&2
 fi
 
 cat <<EOF

@@ -35,16 +35,18 @@ The initramfs is built locally with dracut; it is not part of the signed chain.
 - TPM 2.0 and the IOMMU (Intel VT-d or AMD-Vi) switched on in the firmware.
 - A firmware that lets you delete the Secure Boot keys ("Setup Mode").
 - `sys-kernel/dracut` and `sys-boot/efibootmgr`.
-- An EFI system partition with 400 MB free. The scripts assume it is mounted at `/boot/efi`; set `EAC_ESP=/your/path` in front of the commands otherwise.
+- An EFI system partition with 400 MB free. `install-eac-boot` looks for it at `/boot/efi`, `/efi` and `/boot`, in that order, and prints the one it uses. If yours is mounted elsewhere, name it: `sudo EAC_ESP=/your/path ./eac-boot/install-eac-boot`. The setting goes after `sudo`, because by default `sudo` does not hand on a setting placed in front of it. Later runs and `eac-check` use the partition of the last installation.
 - Graphics:
   - **AMD or Intel:** nothing extra. This path of the scripts has not been run on real hardware.
   - **NVIDIA, GTX 16 / RTX 20 series or newer:** `x11-drivers/nvidia-drivers` must be exactly the version CachyOS built its modules for. The download script tells you both versions.
   - **Older NVIDIA cards** that need the 580 driver series are not handled by the scripts.
 - Init system:
-  - **OpenRC with elogind:** use the adapter in `eac-openrc/`.
+  - **OpenRC:** use the adapter in `eac-openrc/`. Epic's programs also need a library named `libsystemd.so.0`.
+    - **With elogind:** nothing more is needed. The adapter's installer links elogind's library under that name.
+    - **Without elogind** (for example turnstile with seatd): install a package that provides the library without systemd. A user reported that `libsystemd` from the [benzene-overlay](https://github.com/universebenzene/benzene-overlay) works ([issue #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1)); the overlay describes its `sys-libs/libsystemd` as a standalone package for that purpose. This has not been run here.
   - **systemd:** you do not need the adapter. This has not been tested.
 
-Only this layout has been run: GRUB as the main boot loader, dracut, OpenRC with elogind, an ASUS board. If systemd-boot is already your main boot manager, it shares the `loader/` folder on the EFI partition with the entry created here, and the scripts do not handle that.
+Only this layout has been run here: GRUB as the main boot loader, dracut, OpenRC with elogind, an ASUS board. "What was tested" also has one user's report from a different layout. If systemd-boot is already your main boot manager, it shares the `loader/` folder on the EFI partition with the entry created here, and the scripts do not handle that.
 
 ## Before you start
 
@@ -68,7 +70,7 @@ cd Gentoo-EAC-v2-Fortnite
 
 All commands are run from the folder that contains this README.
 
-On **OpenRC**, install the adapter first. It copies a few files and links elogind's library under the name Epic's programs ask for; it starts nothing.
+On **OpenRC**, install the adapter first. It copies a few files and, where elogind is installed, links its library under the name Epic's programs ask for; it starts nothing.
 
 ```bash
 sudo ./eac-openrc/install.sh
@@ -109,6 +111,14 @@ sudo tail -n 12 /var/log/easyanticheat_eos.log
 ```
 
 You want `exit code: 0`, and in the log "a client connected", "service reported ready" and "service ended".
+
+**With `doas` in place of `sudo`.** Epic's program recognizes only `sudo` and `pkexec`. Started through `doas`, it stops with "Unable to infer UID from pkexec/sudo". Name your user with `--uid` at the end of the command (reported in [issue #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1), not run here):
+
+```bash
+doas env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib ./epic/easyanticheat_eos_setup install standalone --uid=$(id -u)
+```
+
+The scripts in this repository only check that they run as root, so `doas` can start them too. A setting such as `EAC_ESP` then goes after `env`: `doas env EAC_ESP=/your/path ./eac-boot/install-eac-boot`.
 
 On **systemd**, skip the adapter and run `sudo ./epic/easyanticheat_eos_setup install standalone` directly.
 
@@ -154,9 +164,9 @@ Then do it.
 sudo ./eac-boot/install-eac-boot
 ```
 
-It copies the EAC kernel's modules to `/usr/lib/modules/`, builds an initramfs with dracut, copies the boot manager, kernel and initramfs to `EFI/cachyos-eac/` on the EFI partition, and creates a firmware entry called **Gentoo EAC** that is not in the boot order. The entry's kernel options are your current ones plus the options EAC checks for. It does not touch your boot loader, your kernels or any key.
+It copies the EAC kernel's modules to `/usr/lib/modules/`, builds an initramfs with dracut (a plain one, also where dracut is set up to build unified kernel images), copies the boot manager, kernel and initramfs to `EFI/cachyos-eac/` on the EFI partition, and creates a firmware entry called **Gentoo EAC** that is not in the boot order. The entry's kernel options are your current ones plus the options EAC checks for. It does not touch your boot loader, your kernels or any key.
 
-It also keeps a copy of the signed kernel in `/boot` under a name GRUB ignores, and writes a small settings file for `eclean-kernel` if that tool is installed and has none. Both are there so that kernel clean-up tools leave the EAC kernel alone; see "Keeping it working".
+It also keeps a copy of the signed kernel in `/boot` under a name GRUB ignores, and writes a small settings file for `eclean-kernel` if that tool is installed and has none. Both are there so that kernel clean-up tools leave the EAC kernel alone. It does neither where the EFI partition holds unified kernel images or boot entries other than the EAC one; see "Keeping it working".
 
 ## Step 5: first start, Secure Boot still off
 
@@ -275,6 +285,7 @@ Your normal Gentoo boot does not depend on any of this. Its boot loader and kern
 - **Going back:** when a different kernel version is unpacked, the previous files are kept in `eac-boot/staging.previous`. `sudo EAC_STAGING=eac-boot/staging.previous ./eac-boot/install-eac-boot` installs them again.
 - **Repairing:** `sudo ./eac-boot/install-eac-boot` puts every file of the Fortnite boot back from this folder, so keep the folder. Run it also after you change your kernel options or your root file system, because the boot entry is a copy made at install time.
 - **Kernel clean-up tools:** the EAC kernel's image is on the EFI partition and not in `/boot`, so `eclean-kernel` would take its modules for leftovers, and the `loader` folder on the EFI partition makes that tool abort. `install-eac-boot` prevents both: it keeps a copy of the signed kernel as `/boot/bzImage-9999-eac-<version>`, and writes `/etc/xdg/eclean-kernel.rc` with `-L std` if `eclean-kernel` is installed and has no settings file. The EAC kernel then counts as one of the kernels `eclean-kernel -n` keeps, so raise that number by one. On the tested machine, `eclean-kernel --pretend` then listed only old Gentoo kernels; an actual clean-up has not been run. `eac-check` reports whether the protection is in place and whether the modules are still there.
+- **Kernel clean-up tools, where your own kernels are unified kernel images:** if the EFI partition holds unified kernel images in `EFI/Linux`, or boot entries other than the EAC one in `loader/entries`, `eclean-kernel` already reads the kernels from there. With `-L std` and the copy in `/boot` it would no longer see them and would take their modules for leftovers, so `install-eac-boot` leaves its settings alone and keeps no copy in `/boot`. Nothing protects the EAC kernel's modules on such a system: `eclean-kernel` removes them unless the EAC kernel is running, and `sudo ./eac-boot/install-eac-boot` puts them back. This case was tried only with `eclean-kernel --pretend` on test folders, not on a real system.
 - **Firmware updates:** a firmware (BIOS) update can reset the Secure Boot keys and the boot entries. Repair as above to get the entry back, then repeat step 6 without `sbctl create-keys`, since your keys still exist in `/var/lib/sbctl`.
 - **Epic updates its service or changes its requirements:** `sudo ./eac-boot/eac-check` shows the state of the machine. `eac-openrc/README.md` lists the `systemctl` calls the adapter knows; an update of Epic's service may make others, and they are recorded in the system log under the tag `eac-openrc-systemctl`.
 
@@ -303,6 +314,8 @@ It does nothing that the scripts do not do, and every command in this section ke
 | Epic's setup: "error while loading shared libraries: libsystemd.so.0" | It was started without `LD_LIBRARY_PATH=/usr/local/libexec/eac-openrc/lib` |
 | `verify-installation` exits with 9 and "The service did not answer" | The adapter is not running: `sudo rc-service easyanticheat_eos start` |
 | `verify-installation` exits with 22 | Your user is not authorized. Run Epic's setup again through `sudo` from your own account |
+| Epic's setup: "Unable to infer UID from pkexec/sudo" | It was started through `doas` or in a root shell. Add `--uid=` and your user's number to the end of the command; see the end of step 1 |
+| Gentoo EAC stops while starting with "VFS: Unable to mount root fs on unknown-block(0,0)" | One cause: the initramfs on the EFI partition is a unified kernel image, which dracut builds when its settings say `uefi="yes"`. Run `install-eac-boot` again; it now tells dracut to build a plain initramfs |
 | "Secure Boot Violation" when starting normal Gentoo | Expected with Secure Boot on and an unsigned boot loader. Switch Secure Boot off |
 | "Secure Boot Violation" when starting Gentoo EAC | The keys were not enrolled as described. Delete them and repeat step 6 |
 | `eac-check`: the NVIDIA module is not loaded | `sudo dmesg \| grep -i -E 'nvidia\|module verification'` in the EAC boot; check that the driver versions match |
@@ -358,6 +371,12 @@ What was observed there: `eac-check` reported all checks passed with Secure Boot
 Not tested: AMD or Intel graphics, a systemd-based Gentoo, other boot loaders or EFI partition layouts, other board vendors, an update of Epic's service, and tournaments (which Epic says are not supported on Linux). The tested installation of Epic's service used an earlier version of the `systemctl` stand-in, which was corrected afterwards; a fresh installation with the current version has not been run from start to finish. The steps under "Removing it" have not been run at all, including Epic's own uninstall through the stand-in.
 
 The window (`gui/eac-gui`) was added on 2026-12-08. Every button was exercised against stand-in scripts, with PyQt6 and with PySide6. On the tested machine, in Plasma 6 on Wayland, the window was then used for a real update from 7.3.7-2 to 7.3.7-3: check, download, and install with the password prompt. After a restart into 7.3.7-3, its full check reported all checks passed with Secure Boot on, and Fortnite ran on that kernel. The restart button itself has not been used.
+
+### Reported by a user
+
+None of this was run here. In [issue #1](https://github.com/firesand/Gentoo-EAC-v2-Fortnite/issues/1), a user reported on 2026-12-10 that Fortnite runs on a Gentoo set up differently: OpenRC without elogind (turnstile and seatd), with `libsystemd` from the benzene-overlay; `doas` in place of `sudo`; the EFI partition at `/efi`; and a dracut that is set up to build unified kernel images. `eac-check` passed there with Secure Boot on, apart from the check for kernel clean-up tools. The game was installed with the Epic Games Launcher and then also started from Faugus Launcher.
+
+Three changes to `install-eac-boot` followed from that report on 2026-12-11: it tells dracut to build a plain initramfs, it finds the EFI partition at `/efi` or `/boot` by itself, and it no longer forces `eclean-kernel` onto the standard layout where the EFI partition holds unified kernel images. What was checked on the tested machine: `--dry-run` prints the same steps as before, apart from the new dracut option; dracut, run by hand with `uefi="yes"` in its settings, wrote a unified kernel image with the old command and a plain initramfs with the new one; the search for the EFI partition was tried with a stand-in for `findmnt`; and the handling of `eclean-kernel` was tried with `eclean-kernel --pretend` on test folders. A real installation with the changed script has not been run on any machine.
 
 ## Credits and sources
 

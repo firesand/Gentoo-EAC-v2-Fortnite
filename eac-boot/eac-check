@@ -13,7 +13,10 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
 CA=/usr/share/cachyos-eac/cachyos-eac-ca.crt
 CA_NAME="CachyOS EAC CA"
-ESP=${EAC_ESP:-/boot/efi}
+STATE=/var/lib/eac-gentoo/state
+# The EFI system partition: EAC_ESP if set, else the one install-eac-boot used.
+ESP=${EAC_ESP:-$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null)}
+ESP=${ESP:-/boot/efi}
 EFI_GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
 
 fails=0
@@ -257,9 +260,9 @@ fi
 # ----------------------------------------------------------- installed files
 # These can be checked from the normal boot too, before restarting into the EAC boot.
 section "Installed files"
-installed=$(sed -n 's/^KERNEL_RELEASE=//p' /var/lib/eac-gentoo/state 2>/dev/null)
+installed=$(sed -n 's/^KERNEL_RELEASE=//p' "$STATE" 2>/dev/null)
 if [ -z "$installed" ]; then
-    fail "No record of an installed EAC kernel (/var/lib/eac-gentoo/state)"
+    fail "No record of an installed EAC kernel ($STATE)"
     hint "Run install-eac-boot."
 else
     if [ -d "/usr/lib/modules/$installed/kernel" ]; then
@@ -269,11 +272,16 @@ else
         hint "Something removed them, for example a kernel clean-up. Repair: sudo ./install-eac-boot"
     fi
     if command -v eclean-kernel >/dev/null; then
-        if [ -e "/boot/bzImage-9999-eac-$installed" ]; then
+        # bls: install-eac-boot found unified kernel images or boot entries other than
+        # the EAC one, and left eclean-kernel as it was. Older records have no such line.
+        if [ "$(sed -n 's/^ECLEAN_LAYOUT=//p' "$STATE" 2>/dev/null)" = bls ]; then
+            printf '[NOTE] %s\n' "Nothing keeps eclean-kernel from removing the EAC kernel's modules on this boot layout"
+            hint "It leaves them alone while the EAC kernel is running. If they are gone: sudo ./install-eac-boot"
+        elif [ -e "/boot/bzImage-9999-eac-$installed" ]; then
             ok "Kernel clean-up tools will leave the EAC kernel alone"
         else
             fail "A kernel clean-up could remove the EAC kernel's modules, or abort"
-            hint "Run install-eac-boot again; current versions protect against this."
+            hint "Run install-eac-boot again; current versions take care of this."
         fi
     fi
 fi
