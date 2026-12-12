@@ -4,12 +4,16 @@
     ./tests/selftest.py
 
 It uses a stand-in for Epic's service (tests/stub-daemon) and its own socket
-names, so it touches neither the real service nor the system.  It shows that
-the activation mechanics work.  It cannot show that Epic's real service accepts
-them, or which systemctl commands Epic's installer really uses.
+names.  The shell scripts are run as copies whose fixed paths point into the
+test's own folder and whose rc-service, rc-update, pgrep, pkill and logger are
+stand-ins that only record what they were asked.  So it touches neither the
+real service nor the system.  It shows that the mechanics work.  It cannot show
+that Epic's real service accepts them, or which systemctl commands Epic's
+installer really uses.
 """
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -143,6 +147,9 @@ def test_activation(work):
         second = adapter.ask()
         check("a second game start activates the service again",
               second is not None and first is not None and second["pid"] != first["pid"], str(second))
+        # The first copy switched the shared socket to blocking before it ended.
+        check("the second start gets the socket as configured, whatever the first one did to it",
+              second is not None and second["problems"] == [], str(second and second["problems"]))
         check("adapter is still running afterwards", adapter.proc.poll() is None)
     finally:
         adapter.stop()
@@ -298,47 +305,199 @@ def test_unit_comparison(work):
     warnings = out.count("WARNING:")
     check("--check with differing unit files: warns about each difference",
           code == 1 and warnings >= 7, f"exit {code}, {warnings} warnings\n{out}")
+    # A setting that is not there has systemd's default, which is not the adapter's.
+    incomplete = {
+        "easyanticheat_eos.socket": "[Unit]\nDescription=x\n[Socket]\n",
+        "easyanticheat_eos.service": "[Service]\nEnvironment=EAC_MODE_SERVICE=1\n",
+    }
+    code, out = run_check(work, incomplete)
+    check("--check with settings missing from the unit files: does not report agreement",
+          code == 1 and "agree with" not in out, f"exit {code}\n{out}")
+    check("--check names each missing setting",
+          all(word in out for word in ("no Listen", "no ExecStart=", "no Type=", "no NonBlocking=")), out)
+    code, out = run_check(work, {"easyanticheat_eos.socket": socket_unit,
+                                 "easyanticheat_eos.service": f"[Service]\nEnvironment=EAC_MODE_SERVICE=1\nExecStart={STUB}\n"},
+                          extra=("--service-type", "simple", "--nonblocking", "no"))
+    check("--check accepts missing settings where systemd's default is what the adapter uses",
+          code == 0 and "agree with" in out, f"exit {code}\n{out}")
 
 
-def test_systemctl():
-    def call(*args):
-        done = subprocess.run([SYSTEMCTL, *args], capture_output=True, text=True, timeout=20)
+STAND_INS = {
+    "rc-service": 'echo "rc-service $*" >> "$LOG"\n'
+                  'case "${2:-}" in\n'
+                  '    status) [ -e "$STATE/started" ] ;;\n'
+                  '    start|restart) : > "$STATE/started" ;;\n'
+                  '    stop) rm -f "$STATE/started" ;;\n'
+                  'esac\n',
+    "rc-update": 'echo "rc-update $*" >> "$LOG"\n'
+                 'case "${1:-}" in\n'
+                 '    show) if [ -e "$STATE/enabled" ]; then echo " easyanticheat_eos | default"; fi ;;\n'
+                 '    add) : > "$STATE/enabled" ;;\n'
+                 '    del) rm -f "$STATE/enabled" ;;\n'
+                 'esac\n',
+    "pgrep": '[ -e "$STATE/daemon" ]\n',
+    "pkill": 'echo "pkill $*" >> "$LOG"\nrm -f "$STATE/daemon"\n',
+    "logger": 'echo "logger $*" >> "$LOG"\n',
+    "id": 'if [ "${1:-}" = -u ]; then echo 0; else exec /usr/bin/id "$@"; fi\n',
+}
+
+
+class Sandbox:
+    """A folder with stand-ins for the commands that would reach the system, and copies
+    of the shell scripts whose fixed paths point into that folder."""
+
+    def __init__(self, work, name):
+        self.root = os.path.join(work, name)
+        self.bin, self.state = os.path.join(self.root, "bin"), os.path.join(self.root, "state")
+        self.log = os.path.join(self.root, "calls.log")
+        for folder in (self.bin, self.state, os.path.join(self.root, "init.d"), os.path.join(self.root, "conf.d")):
+            os.makedirs(folder)
+        for command, body in STAND_INS.items():
+            path = os.path.join(self.bin, command)
+            with open(path, "w") as handle:
+                handle.write(f"#!/bin/sh\nLOG='{self.log}'\nSTATE='{self.state}'\n{body}")
+            os.chmod(path, 0o755)
+
+    def copy(self, script, replacements):
+        with open(os.path.join(ROOT, script)) as handle:
+            text = handle.read()
+        for old, new in replacements:
+            if old not in text:
+                sys.exit(f"selftest: {script} no longer contains {old!r}; the test has to follow the script")
+            text = text.replace(old, new)
+        path = os.path.join(self.root, script)
+        with open(path, "w") as handle:
+            handle.write(text)
+        os.chmod(path, 0o755)
+        return path
+
+    def flag(self, name, present=True):
+        path = os.path.join(self.state, name)
+        if present:
+            open(path, "w").close()
+        elif os.path.exists(path):
+            os.remove(path)
+
+    def has(self, name):
+        return os.path.exists(os.path.join(self.state, name))
+
+    def calls(self, clear=True):
+        try:
+            with open(self.log) as handle:
+                lines = [line for line in handle.read().splitlines() if not line.startswith("logger ")]
+        except FileNotFoundError:
+            lines = []
+        if clear and os.path.exists(self.log):
+            os.remove(self.log)
+        return lines
+
+
+def test_systemctl(work):
+    box = Sandbox(work, "systemctl-sandbox")
+    init = os.path.join(box.root, "init.d", "easyanticheat_eos")
+    socket_unit = os.path.join(box.root, "easyanticheat_eos.socket")
+    systemctl = box.copy("systemctl", [
+        ("PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH={box.bin}:/usr/bin:/bin"),
+        ('[ -x "/etc/init.d/$service" ]', f'[ -x "{box.root}/init.d/$service" ]'),
+        ("socket_unit=/usr/lib/systemd/system/easyanticheat_eos.socket", f"socket_unit={socket_unit}"),
+    ])
+
+    def call(*args, cwd=None):
+        done = subprocess.run([systemctl, *args], capture_output=True, text=True, timeout=20, cwd=cwd)
         return done.returncode, done.stdout.strip()
 
     unit = "easyanticheat_eos.socket"
-    installed = os.path.exists("/etc/init.d/easyanticheat_eos")
     code, out = call("--version")
     check("systemctl stand-in: --version answers in systemctl's format", code == 0 and out.startswith("systemd 249 ("), out)
-    check("systemctl stand-in: daemon-reload succeeds", call("daemon-reload")[0] == 0)
     check("systemctl stand-in: unknown command is refused", call("isolate", unit)[0] == 2)
     check("systemctl stand-in: other units are refused", call("start", "sshd.service")[0] == 2)
     check("systemctl stand-in: unknown option is refused", call("--user", "start", unit)[0] == 2)
-    # The forms read out of Epic's setup program. Only commands that change nothing are tried.
+    check("systemctl stand-in: a command without a unit is refused", call("stop")[0] == 2)
+    check("systemctl stand-in: refusals reach nothing on the system", box.calls() == [])
+
+    # Before the adapter is installed.
+    check("systemctl stand-in: is-active says inactive when not installed", call("is-active", unit) == (3, "inactive"))
+    check("systemctl stand-in: is-enabled says disabled when not installed", call("is-enabled", unit) == (1, "disabled"))
+    check("systemctl stand-in: start fails clearly when not installed", call("start", unit)[0] == 4)
+    check("systemctl stand-in: daemon-reload does nothing when not installed",
+          call("daemon-reload")[0] == 0 and not box.has("started"))
+    box.calls()
+
+    # Installed. The forms are those read out of Epic's setup program.
+    with open(init, "w") as handle:
+        handle.write("#!/sbin/openrc-run\n")
+    os.chmod(init, 0o755)
+    check("systemctl stand-in: daemon-reload without Epic's socket unit starts nothing",
+          call("daemon-reload")[0] == 0 and not box.has("started"))
+    open(socket_unit, "w").close()
+    code = call("daemon-reload")[0]
+    check("systemctl stand-in: daemon-reload starts the socket once Epic's socket unit exists",
+          code == 0 and box.has("started") and "rc-service easyanticheat_eos start" in box.calls(), str(code))
+    check("systemctl stand-in: is-active says active for the started socket", call("is-active", unit) == (0, "active"))
     accepted = all(call("is-enabled", "--quiet", name)[0] in (0, 1)
                    for name in ("easyanticheat_eos.socket", "easyanticheat_eos.service", "easyanticheat_eos.*"))
     check("systemctl stand-in: accepts Epic's unit names, including the easyanticheat_eos.* pattern", accepted)
     with tempfile.TemporaryDirectory() as decoy:
         for name in ("easyanticheat_eos.log", "easyanticheat_eos.old"):
             open(os.path.join(decoy, name), "w").close()
-        done = subprocess.run([SYSTEMCTL, "is-enabled", "easyanticheat_eos.*"], cwd=decoy,
-                              capture_output=True, text=True, timeout=20)
-    check("systemctl stand-in: the unit pattern is not expanded to file names", done.returncode in (0, 1),
-          done.stderr)
-    check("systemctl stand-in: a command without a unit is refused", call("stop")[0] == 2)
+        code = call("is-enabled", "easyanticheat_eos.*", cwd=decoy)[0]
+    check("systemctl stand-in: the unit pattern is not expanded to file names", code in (0, 1), str(code))
+    box.calls()
+
     # Stopping only Epic's service must leave the OpenRC service (the listening socket) alone.
-    before = subprocess.run(["rc-service", "easyanticheat_eos", "status"], capture_output=True).returncode
+    box.flag("daemon")
     code = call("--quiet", "stop", "easyanticheat_eos.service")[0]
-    after = subprocess.run(["rc-service", "easyanticheat_eos", "status"], capture_output=True).returncode
-    check("systemctl stand-in: stopping only Epic's service leaves the socket's OpenRC service as it was",
-          code == 0 and before == after, f"exit {code}, status {before} -> {after}")
-    done = subprocess.run([os.path.join(ROOT, "systemd-run"), "--user", "true"], capture_output=True, text=True)
+    calls = box.calls()
+    check("systemctl stand-in: stopping only Epic's service ends that program and nothing else",
+          code == 0 and calls == ["pkill -TERM -x -f /usr/local/bin/easyanticheat_eos"] and box.has("started"),
+          f"exit {code}, {calls}")
+    code = call("stop", "easyanticheat_eos.*")[0]
+    check("systemctl stand-in: stopping the socket stops the OpenRC service",
+          code == 0 and not box.has("started") and "rc-service easyanticheat_eos stop" in box.calls(), str(code))
+    code = call("enable", "--now", unit)[0]
+    check("systemctl stand-in: enable --now adds it to the runlevel and starts it",
+          code == 0 and box.has("enabled") and box.has("started"), str(code))
+    check("systemctl stand-in: is-enabled says enabled afterwards", call("is-enabled", unit) == (0, "enabled"))
+
+    done = subprocess.run([os.path.join(ROOT, "systemd-run"), "--user", "true"], capture_output=True, text=True,
+                          env={**os.environ, "PATH": box.bin + ":" + os.environ.get("PATH", "/usr/bin:/bin")})
     check("systemd-run stand-in: refuses and says why", done.returncode == 1 and "not available" in done.stderr)
-    if installed:
-        print("SKIP  systemctl stand-in: not-installed answers (the service is installed on this system)")
-    else:
-        check("systemctl stand-in: is-active says inactive when not installed", call("is-active", unit) == (3, "inactive"))
-        check("systemctl stand-in: is-enabled says disabled when not installed", call("is-enabled", unit) == (1, "disabled"))
-        check("systemctl stand-in: start fails clearly when not installed", call("start", unit)[0] == 4)
+
+
+def test_uninstall(work):
+    def uninstall(name, change_settings):
+        box = Sandbox(work, name)
+        script = box.copy("uninstall.sh", [
+            ("base=/usr/local/libexec/eac-openrc", f"base={box.root}/libexec"),
+            ("initd=/etc/init.d/easyanticheat_eos", f"initd={box.root}/init.d/easyanticheat_eos"),
+            ("confd=/etc/conf.d/easyanticheat_eos", f"confd={box.root}/conf.d/easyanticheat_eos"),
+        ])
+        shutil.copy(os.path.join(ROOT, "easyanticheat_eos.confd"), box.root)
+        os.makedirs(os.path.join(box.root, "libexec", "bin"))
+        os.makedirs(os.path.join(box.root, "libexec", "lib"))
+        for path in ("libexec/eac-activate", "libexec/bin/systemctl", "libexec/bin/systemd-run"):
+            open(os.path.join(box.root, path), "w").close()
+        shutil.copy(os.path.join(ROOT, "easyanticheat_eos.initd"), os.path.join(box.root, "init.d", "easyanticheat_eos"))
+        os.chmod(os.path.join(box.root, "init.d", "easyanticheat_eos"), 0o755)
+        settings = os.path.join(box.root, "conf.d", "easyanticheat_eos")
+        shutil.copy(os.path.join(ROOT, "easyanticheat_eos.confd"), settings)
+        if change_settings:
+            with open(settings, "a") as handle:
+                handle.write('EAC_READY_TIMEOUT="120"\n')
+        done = subprocess.run(["sh", script], capture_output=True, text=True, timeout=20,
+                              env={**os.environ, "PATH": box.bin + ":" + os.environ.get("PATH", "/usr/bin:/bin")})
+        return box, settings, done
+
+    box, settings, done = uninstall("uninstall-plain", change_settings=False)
+    check("uninstall: removes the adapter and the settings file it installed",
+          done.returncode == 0 and not os.path.exists(settings)
+          and not os.path.exists(os.path.join(box.root, "init.d", "easyanticheat_eos"))
+          and not os.path.exists(os.path.join(box.root, "libexec")), done.stdout + done.stderr)
+    box, settings, done = uninstall("uninstall-changed", change_settings=True)
+    check("uninstall: keeps a settings file that was changed, and says so",
+          done.returncode == 0 and os.path.exists(settings) and "Kept" in done.stdout, done.stdout + done.stderr)
+    check("uninstall: stops and disables through OpenRC only",
+          box.calls() == ["rc-service easyanticheat_eos stop", "rc-update del easyanticheat_eos default"])
 
 
 def test_syntax():
@@ -358,7 +517,8 @@ def main():
                      test_stop_takes_service_down, test_adapter_killed, test_address_in_use,
                      test_unit_comparison):
             test(work)
-        test_systemctl()
+        test_systemctl(work)
+        test_uninstall(work)
         test_syntax()
     failed = [name for name, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} of {len(results)} checks passed.")

@@ -7,6 +7,7 @@ set -eu
 
 [ "$(id -u)" -eq 0 ] || { echo "Run this with sudo." >&2; exit 1; }
 
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 base=/usr/local/libexec/eac-openrc
 initd=/etc/init.d/easyanticheat_eos
 confd=/etc/conf.d/easyanticheat_eos
@@ -21,7 +22,16 @@ if [ -x "$initd" ]; then
     rc-update del easyanticheat_eos default 2>/dev/null || :
 fi
 
-rm -f "$initd" "$confd" "$base/eac-activate" "$base/bin/systemctl" "$base/bin/systemd-run"
+rm -f "$initd" "$base/eac-activate" "$base/bin/systemctl" "$base/bin/systemd-run"
+# install.sh keeps a settings file that is already there, so this one may be yours.
+# It is removed only if it is still the file that install.sh puts there.
+if [ -e "$confd" ]; then
+    if [ -f "$here/easyanticheat_eos.confd" ] && cmp -s "$confd" "$here/easyanticheat_eos.confd"; then
+        rm -f "$confd"
+    else
+        echo "Kept $confd because it is not the file this adapter installs. Remove it yourself if you do not need it."
+    fi
+fi
 # Remove the library link only if it is the link to elogind that install.sh makes.
 if [ -L "$base/lib/libsystemd.so.0" ] && [ "$(readlink "$base/lib/libsystemd.so.0")" = /usr/lib64/libelogind.so.0 ]; then
     rm -f "$base/lib/libsystemd.so.0"

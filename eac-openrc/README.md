@@ -31,14 +31,16 @@ Read on 2026-12-04 from the text inside `easyanticheat_eos_setup` version 0.1.7,
 
 ## What is tested and what is not
 
-Tested with `./tests/selftest.py` (44 checks, all passing), using a stand-in for Epic's service:
+Tested with `./tests/selftest.py` (61 checks, all passing), using a stand-in for Epic's service. The shell scripts are run as copies whose fixed paths point into the test's own folder, with stand-ins for `rc-service`, `rc-update`, `pgrep`, `pkill` and `logger`, so the test reaches neither the real service nor the system log:
 
 - A game connection that arrives before the service runs is handed to it and answered.
 - The service receives the socket and environment systemd would give it.
-- A second start works, and the adapter keeps running between starts.
+- A second start works, the adapter keeps running between starts, and the service gets the socket in the configured blocking mode each time, whatever the copy before it did to it.
 - A service that exits early or never reports ready is ended, logged, and does not cause a restart loop.
 - Stopping or killing the adapter also ends the service and frees the socket.
-- The `systemctl` stand-in accepts the unit names Epic's setup program uses and refuses everything else.
+- The `systemctl` stand-in accepts the unit names Epic's setup program uses and refuses everything else. Stopping only Epic's service ends that program and leaves the socket; stopping the socket stops the OpenRC service.
+- `eac-activate --check` reports a unit file that lacks a setting, where systemd's default for it differs from what the adapter does.
+- `uninstall.sh` removes the settings file only if it is still the one `install.sh` puts there.
 
 Not tested yet:
 
@@ -73,3 +75,5 @@ sudo env PATH=/usr/local/libexec/eac-openrc/bin:/usr/sbin:/usr/bin LD_LIBRARY_PA
 ```bash
 sudo ./uninstall.sh
 ```
+
+`/etc/conf.d/easyanticheat_eos` is kept if you changed it, or if it was there before the adapter was installed; the script says so. The log `/var/log/easyanticheat_eos.log` is kept as well.

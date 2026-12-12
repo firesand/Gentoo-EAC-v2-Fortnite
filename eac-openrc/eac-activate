@@ -187,7 +187,11 @@ def compare_with_units(args):
         found.append(path)
         listen = {"ListenSequentialPacket": "seqpacket", "ListenStream": "stream",
                   "ListenDatagram": "datagram"}
-        for key, value in read_unit(path).get("Socket", []):
+        settings = read_unit(path).get("Socket", [])
+        if not any(key.startswith("Listen") for key, _ in settings):
+            differences.append(f"{path}: names no socket to listen on (no Listen... setting), "
+                               f"adapter listens on @{args.socket_name}")
+        for key, value in settings:
             if key in listen:
                 if listen[key] != args.socket_type:
                     differences.append(f"{path}: socket type is {listen[key]}, adapter uses "
@@ -206,7 +210,19 @@ def compare_with_units(args):
     if path:
         found.append(path)
         unit_env = []
-        for key, value in read_unit(path).get("Service", []):
+        settings = read_unit(path).get("Service", [])
+        present = {key for key, _ in settings}
+        # What systemd does when a setting is not there.
+        if "ExecStart" not in present:
+            differences.append(f"{path}: names no program to start (no ExecStart=), "
+                               f"adapter starts {args.daemon}")
+        if "Type" not in present and args.service_type != "simple":
+            differences.append(f"{path}: has no Type=, which means simple to systemd; adapter uses "
+                               f"{args.service_type} (EAC_SERVICE_TYPE in {conf})")
+        if "NonBlocking" not in present and args.nonblocking:
+            differences.append(f"{path}: has no NonBlocking=, which means no to systemd; adapter uses "
+                               f"yes (EAC_NONBLOCKING in {conf})")
+        for key, value in settings:
             if key == "ExecStart":
                 words = shlex.split(value.lstrip("-@:+!"))
                 if words and words[0] != args.daemon:
@@ -270,8 +286,8 @@ def make_listener(args):
                   f"(rc-service easyanticheat_eos stop; pkill -f '^{args.daemon}').")
         raise
     sock.listen(socket.SOMAXCONN)
-    # The blocking mode travels with the socket to the service, as systemd's NonBlocking= does.
-    sock.setblocking(not args.nonblocking)
+    # The blocking mode the service is to get (NonBlocking=) is set at each start, in child_exec.
+    sock.setblocking(False)
     return sock
 
 
@@ -292,6 +308,7 @@ def make_notify_socket(args):
 def drain_pending(listener):
     """Close connections nobody will serve, so a failed start is not retried forever."""
     closed = 0
+    listener.setblocking(False)     # the service that ended may have left it blocking
     while select.select([listener], [], [], 0)[0]:
         try:
             conn, _ = listener.accept()
@@ -334,6 +351,9 @@ def child_exec(args, listener, notify_path, lib_dir, path):
         if listener.fileno() != 3:
             os.dup2(listener.fileno(), 3)
         os.set_inheritable(3, True)
+        # Set for every start, as systemd does: the mode belongs to the socket itself,
+        # so a change made by the last copy of the service would otherwise still be there.
+        os.set_blocking(3, not args.nonblocking)
         null = os.open("/dev/null", os.O_RDONLY)
         os.dup2(null, 0)
         os.closerange(4, 65536)
