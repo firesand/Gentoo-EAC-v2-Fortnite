@@ -11,6 +11,7 @@ set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
+STATE=/var/lib/eac-gentoo/state
 
 die() { echo "Error: $*" >&2; exit 1; }
 
@@ -24,11 +25,37 @@ run() {
 
 command -v efibootmgr >/dev/null || die "efibootmgr is not installed."
 listing=$(efibootmgr) || die "Could not read the firmware boot entries."
-# EAC_ENTRY overrides the search; it exists for testing.
-number=${EAC_ENTRY:-$(printf '%s\n' "$listing" | grep -i -F "$LOADER" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -1 || true)}
+# The entry is told apart by the partition it names as well as by the file: the
+# same file name on another partition (a second installation, a disk that was
+# replaced) is a different entry. install-eac-boot records the partition; for an
+# installation made before it did, the mounted EFI partition is asked.
+partuuid=$(sed -n 's/^ESP_PARTUUID=//p' "$STATE" 2>/dev/null || true)
+if [ -z "$partuuid" ]; then
+    esp=${EAC_ESP:-$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null || true)}
+    esp=${esp:-/boot/efi}
+    if [ "$(findmnt -no TARGET --target "$esp" 2>/dev/null || true)" = "$esp" ]; then
+        partuuid=$(lsblk -no PARTUUID "$(findmnt -no SOURCE "$esp")" 2>/dev/null | head -1 || true)
+    fi
+fi
+[[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+
+by_file=$(printf '%s\n' "$listing" | grep -i -F "$LOADER" || true)
+matching=$by_file
+if [ -n "$partuuid" ]; then
+    matching=$(printf '%s\n' "$by_file" | grep -i -F "$partuuid" || true)
+fi
+numbers=$(printf '%s\n' "$matching" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p')
+# EAC_ENTRY names the entry to use; it is for the cases below and for testing.
+number=${EAC_ENTRY:-$(printf '%s\n' "$numbers" | head -1)}
 order=$(printf '%s\n' "$listing" | sed -n 's/^BootOrder: //p')
+if [ -z "$number" ] && [ -n "$by_file" ]; then
+    die "The firmware has an entry for the EAC boot manager, but on another partition than the one this installation uses. Run install-eac-boot to create the entry for this one."
+fi
 [ -n "$number" ] || die "There is no Gentoo EAC boot entry yet. Run install-eac-boot first."
 [[ "$number" =~ ^[0-9A-Fa-f]{4}$ ]] || die "Unexpected entry number: $number"
+if [ -z "${EAC_ENTRY:-}" ] && [ -z "$partuuid" ] && [ "$(printf '%s\n' "$numbers" | grep -c .)" -gt 1 ]; then
+    die "Several firmware entries start the EAC boot manager ($(printf '%s\n' "$numbers" | paste -sd' ' -)), and the partition of this installation could not be determined. Name the one to use, for example: sudo EAC_ENTRY=$number $0 $action"
+fi
 
 # The boot order without our entry, as a comma-separated list.
 others=$(printf '%s\n' "$order" | tr ',' '\n' | grep -v -i -x "$number" | paste -sd, - || true)

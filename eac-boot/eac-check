@@ -13,6 +13,7 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 EAC_REQ="lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0 intel_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1"
 CA=/usr/share/cachyos-eac/cachyos-eac-ca.crt
 CA_NAME="CachyOS EAC CA"
+LOADER='\EFI\cachyos-eac\systemd-bootx64.efi'
 STATE=/var/lib/eac-gentoo/state
 # The EFI system partition: EAC_ESP if set, else the one install-eac-boot used.
 ESP=${EAC_ESP:-$(sed -n 's/^ESP=//p' "$STATE" 2>/dev/null)}
@@ -153,41 +154,34 @@ else
 fi
 
 # ---------------------------------------------------------------- boot chain
+# The firmware side of this boot. Whether the files on disk are right is under
+# "Installed files" below, because that can be judged from any boot.
 section "Boot chain"
 have_ca=0
 if openssl x509 -in "$CA" -outform DER -out "$tmp/ca.der" 2>/dev/null; then
     have_ca=1
 else
-    fail "$CA is missing (install-eac-boot puts it there)"
+    skip "Enrolled certificate and what verified this boot (the certificate file is missing, see Installed files)"
 fi
 
 signed_by_cachyos() {
     local file=$1 what=$2 count
     if [ ! -f "$file" ]; then
         fail "$what is missing ($file)"
+        hint "$repair"
     elif ! sbverify --cert "$CA" "$file" >/dev/null 2>&1; then
         fail "$what is not signed by CachyOS ($file)"
+        hint "$repair"
     else
         count=$(sbverify --list "$file" 2>/dev/null | grep -c '^signature')
         if [ "$count" -eq 1 ]; then
             ok "$what is signed by CachyOS"
         else
             fail "$what carries $count signatures; Easy Anti-Cheat accepts exactly one"
-            hint "Something re-signed it (sbctl?). Run install-eac-boot again to restore the original."
+            hint "Something re-signed it (sbctl?). $repair"
         fi
     fi
 }
-if [ "$have_ca" -eq 0 ]; then
-    :
-elif [ "$root" -eq 0 ]; then
-    skip "Signatures of the boot files (needs sudo)"
-elif ! command -v sbverify >/dev/null; then
-    skip "Signatures of the boot files (install app-crypt/sbsigntools)"
-else
-    signed_by_cachyos "$ESP/EFI/cachyos-eac/systemd-bootx64.efi" "The boot manager"
-    signed_by_cachyos "$ESP/EFI/cachyos-eac/vmlinuz" "The kernel"
-fi
-
 if [ "$have_ca" -eq 0 ]; then
     :
 elif [ "$root" -eq 0 ]; then
@@ -260,16 +254,21 @@ fi
 # ----------------------------------------------------------- installed files
 # These can be checked from the normal boot too, before restarting into the EAC boot.
 section "Installed files"
+repair="Repair: sudo ./install-eac-boot"
 installed=$(sed -n 's/^KERNEL_RELEASE=//p' "$STATE" 2>/dev/null)
+if [ "$have_ca" -eq 0 ]; then
+    fail "The certificate file is missing ($CA)"
+    hint "$repair"
+fi
 if [ -z "$installed" ]; then
     fail "No record of an installed EAC kernel ($STATE)"
-    hint "Run install-eac-boot."
+    hint "Run: sudo ./install-eac-boot"
 else
     if [ -d "/usr/lib/modules/$installed/kernel" ]; then
         ok "The modules of the EAC kernel are in place ($installed)"
     else
         fail "The modules of the EAC kernel are missing (/usr/lib/modules/$installed)"
-        hint "Something removed them, for example a kernel clean-up. Repair: sudo ./install-eac-boot"
+        hint "Something removed them, for example a kernel clean-up. $repair"
     fi
     if command -v eclean-kernel >/dev/null; then
         # bls: install-eac-boot found unified kernel images or boot entries other than
@@ -281,10 +280,112 @@ else
             ok "Kernel clean-up tools will leave the EAC kernel alone"
         else
             fail "A kernel clean-up could remove the EAC kernel's modules, or abort"
-            hint "Run install-eac-boot again; current versions take care of this."
+            hint "Current versions of install-eac-boot take care of this. $repair"
         fi
     fi
 fi
+
+# The boot files on the EFI partition: all there, signed, and belonging together.
+boot=$ESP/EFI/cachyos-eac
+entry=$ESP/loader/entries/gentoo-eac.conf
+if [ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" != "$ESP" ]; then
+    skip "The boot files ($ESP is not mounted)"
+elif [ "$root" -eq 0 ] && { [ ! -r "$ESP" ] || [ ! -x "$ESP" ]; }; then
+    skip "The boot files on $ESP (needs sudo)"
+else
+    if [ "$have_ca" -eq 1 ] && command -v sbverify >/dev/null; then
+        signed_by_cachyos "$boot/systemd-bootx64.efi" "The boot manager"
+        signed_by_cachyos "$boot/vmlinuz" "The kernel"
+    else
+        for pair in "systemd-bootx64.efi:The boot manager" "vmlinuz:The kernel"; do
+            if [ -f "$boot/${pair%%:*}" ]; then
+                ok "${pair#*:} is there"
+            else
+                fail "${pair#*:} is missing ($boot/${pair%%:*})"
+                hint "$repair"
+            fi
+        done
+        if [ "$have_ca" -eq 1 ]; then
+            skip "Signatures of the boot files (install app-crypt/sbsigntools)"
+        fi
+    fi
+    if [ -n "$installed" ] && [ -f "$boot/vmlinuz" ] && [ -r "/usr/lib/modules/$installed/vmlinuz" ]; then
+        if cmp -s "$boot/vmlinuz" "/usr/lib/modules/$installed/vmlinuz"; then
+            ok "The kernel on the EFI partition is the installed EAC kernel"
+        else
+            fail "The kernel on the EFI partition is not the installed EAC kernel ($installed)"
+            hint "$repair"
+        fi
+    fi
+    if [ ! -s "$boot/initrd" ]; then
+        fail "The initramfs is missing or empty ($boot/initrd)"
+        hint "$repair"
+    elif [ "$(od -An -tx1 -N2 "$boot/initrd" 2>/dev/null | tr -d ' \n')" = 4d5a ]; then
+        fail "The initramfs is an EFI program (a unified kernel image), which the kernel cannot use as one"
+        hint "$repair"
+    elif [ -n "$installed" ] && [ -r "/var/lib/eac-gentoo/initramfs-$installed.img" ]; then
+        if cmp -s "$boot/initrd" "/var/lib/eac-gentoo/initramfs-$installed.img"; then
+            ok "The initramfs is the one built for the installed EAC kernel"
+        else
+            fail "The initramfs on the EFI partition is not the one built for the installed EAC kernel ($installed)"
+            hint "An update that was interrupted can leave it like this. $repair"
+        fi
+    else
+        ok "The initramfs is there"
+    fi
+    if [ ! -f "$entry" ]; then
+        fail "The boot entry is missing ($entry)"
+        hint "$repair"
+    else
+        problems=""
+        for key in linux initrd; do
+            path=$(awk -v key="$key" '$1 == key { print $2; exit }' "$entry")
+            if [ -z "$path" ] || [ ! -f "$ESP$path" ]; then
+                problems+=" its $key line names no file that is there;"
+            fi
+        done
+        options=" $(sed -n 's/^options[[:space:]]*//p' "$entry") "
+        for opt in $EAC_REQ; do
+            [[ "$options" == *" $opt "* ]] || problems+=" option $opt is missing;"
+        done
+        [[ "$options" == *" root="* ]] || problems+=" it has no root= option;"
+        if [ -z "$problems" ]; then
+            ok "The boot entry names files that are there and has the EAC kernel options"
+        else
+            fail "The boot entry cannot be used:${problems%;}"
+            hint "$repair"
+        fi
+    fi
+fi
+
+# The firmware's entry, for the partition this installation uses.
+if ! command -v efibootmgr >/dev/null || ! listing=$(efibootmgr 2>/dev/null); then
+    skip "The firmware boot entry (efibootmgr could not read the entries)"
+else
+    # install-eac-boot records the partition; for an installation made before it
+    # did, the mounted EFI partition is asked. Without either, the file name decides.
+    partuuid=$(sed -n 's/^ESP_PARTUUID=//p' "$STATE" 2>/dev/null)
+    if [ -z "$partuuid" ] && [ "$(findmnt -no TARGET --target "$ESP" 2>/dev/null)" = "$ESP" ]; then
+        partuuid=$(lsblk -no PARTUUID "$(findmnt -no SOURCE "$ESP")" 2>/dev/null | head -1)
+    fi
+    [[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+    by_file=$(printf '%s\n' "$listing" | grep -i -F "$LOADER")
+    matching=$by_file
+    if [ -n "$partuuid" ]; then
+        matching=$(printf '%s\n' "$by_file" | grep -i -F "$partuuid")
+    fi
+    number=$(printf '%s\n' "$matching" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -1)
+    if [ -n "$number" ]; then
+        ok "The firmware has a boot entry for the EAC boot manager (Boot$number)"
+    elif [ -n "$by_file" ]; then
+        fail "The firmware's entry for the EAC boot manager is for another partition than this installation's"
+        hint "$repair"
+    else
+        fail "The firmware has no boot entry for the EAC boot manager"
+        hint "A firmware update can remove it. $repair"
+    fi
+fi
+
 
 # ------------------------------------------------------------------- service
 section "Easy Anti-Cheat service"
@@ -293,7 +394,9 @@ if [ -x /usr/local/bin/easyanticheat_eos ]; then
 else
     fail "Epic's service program is not installed (/usr/local/bin/easyanticheat_eos)"
 fi
-if grep -qF '@easyanticheat_eos' /proc/net/unix 2>/dev/null; then
+# Flags 00010000 marks a socket that is listening. A game that is connected shows
+# the same name without it, and other names may merely begin the same way.
+if awk '$NF == "@easyanticheat_eos" && $4 == "00010000" { found = 1 } END { exit !found }' /proc/net/unix 2>/dev/null; then
     ok "The Easy Anti-Cheat socket @easyanticheat_eos is listening"
 else
     fail "Nothing is listening on @easyanticheat_eos"

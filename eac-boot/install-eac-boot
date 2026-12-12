@@ -8,7 +8,8 @@
 # What it changes:
 #   /usr/lib/modules/<kernel>-cachyos-eac      the EAC kernel's modules (new folder)
 #   /var/lib/eac-gentoo/                       initramfs built by dracut, and a note of what was installed
-#   <ESP>/EFI/cachyos-eac/                     signed boot manager, kernel, initramfs
+#   <ESP>/EFI/cachyos-eac/                     signed boot manager, kernel, initramfs. They are written
+#                                              beside the ones in use and checked before they replace them.
 #   <ESP>/loader/                              one boot entry (and loader.conf if missing)
 #   one new firmware boot entry, NOT added to the boot order
 #   /usr/share/cachyos-eac/, /var/lib/sbctl/keys/custom/db/   the CA certificate
@@ -89,7 +90,8 @@ done
 note "Kernel: $krel"
 
 nvidia_module=""
-nvidia_gentoo=$(find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null \
+# (A system without any x11-drivers package has no such folder; find then fails, which is fine.)
+nvidia_gentoo=$({ find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null || true; } \
                 | sed -E 's/^nvidia-drivers-//; s/-r[0-9]+$//' | head -1)
 if [ -f "$nvidia_ko" ]; then
     [ -n "$nvidia_gentoo" ] || die "The downloaded files contain NVIDIA modules, but x11-drivers/nvidia-drivers is not installed."
@@ -152,6 +154,17 @@ if [ "$dry" -eq 1 ] && [ ! -r "$ESP" ]; then
 fi
 dest=$ESP/EFI/cachyos-eac
 
+# Firmware entries are told apart by the partition they name as well as by the
+# file: the same file name on another partition (a second installation, a disk
+# that was replaced) is a different entry. Only GPT partitions have such an ID.
+partuuid=$(lsblk -no PARTUUID "$esp_dev" 2>/dev/null | head -1 || true)
+[[ "$partuuid" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]] || partuuid=""
+loader_entries() {      # numbers of all entries that start a file of the loader's name
+    { efibootmgr 2>/dev/null || true; } | { grep -i -F "$LOADER" || true; } \
+        | { if [ -n "${1:-}" ]; then grep -i -F "$1" || true; else cat; fi; } \
+        | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p'
+}
+
 # ------------------------------------------------------- kernel command line
 # The options of the running system, without what the boot loader added and
 # without earlier EAC options, followed by the EAC options. Set EAC_CMDLINE_BASE
@@ -177,7 +190,19 @@ printf '%s\n' "$entry_text" | sed 's/^/    /'
 
 # ------------------------------------------------------------------- install
 remounted=0
+pending_on_esp=0
+renaming=0
+pending=()
 cleanup() {
+    if [ "$renaming" -eq 1 ]; then
+        echo "Warning: stopped while the new boot files were taking the place of the old ones, so the" >&2
+        echo "Fortnite boot may hold a mixed set now. Run this script again to put it right. Your normal" >&2
+        echo "boot is not affected." >&2
+    fi
+    if [ "$pending_on_esp" -eq 1 ]; then
+        # Stopped before the new boot files took the place of the old ones.
+        rm -f -- "${pending[@]}" || echo "Warning: could not remove the unfinished copies in $dest." >&2
+    fi
     if [ "$remounted" -eq 1 ]; then
         mount -o remount,ro "$ESP" || echo "Warning: could not put $ESP back to read-only." >&2
     fi
@@ -215,12 +240,42 @@ if [ "$read_only" -eq 1 ]; then
     if [ "$dry" -eq 0 ]; then remounted=1; fi
 fi
 run install -d "$dest" "$ESP/loader/entries"
-run install -m 0644 "$vmlinuz" "$dest/vmlinuz"
-run install -m 0644 "$sdboot" "$dest/systemd-bootx64.efi"
-run install -m 0644 "$initramfs" "$dest/initrd"
-echo "    + write $ESP/loader/entries/gentoo-eac.conf"
+# The new files are first written beside the ones in use, under other names,
+# and checked there. Only when all four are complete and correct do they take
+# the place of the old ones. Until then a failure (a full partition, a write
+# error, an interruption) leaves the boot files in use whole, and they still
+# belong together. What remains is the instant of the four renames: if the
+# power fails right then, the set can be mixed, and running this script again
+# puts it right. eac-check tells whether the files belong together.
+entry=$ESP/loader/entries/gentoo-eac.conf
+pending=("$dest/vmlinuz.new" "$dest/systemd-bootx64.efi.new" "$dest/initrd.new" "$entry.new")
+run rm -f -- "${pending[@]}"
+if [ "$dry" -eq 0 ]; then pending_on_esp=1; fi
+run install -m 0644 "$vmlinuz" "$dest/vmlinuz.new"
+run install -m 0644 "$sdboot" "$dest/systemd-bootx64.efi.new"
+run install -m 0644 "$initramfs" "$dest/initrd.new"
+echo "    + write $entry.new"
 if [ "$dry" -eq 0 ]; then
-    printf '%s\n' "$entry_text" > "$ESP/loader/entries/gentoo-eac.conf"
+    printf '%s\n' "$entry_text" > "$entry.new"
+    sync -f "$dest"
+    untouched="The boot files in use were not touched."
+    cmp -s "$vmlinuz" "$dest/vmlinuz.new" || die "The new kernel on $ESP differs from the downloaded one. $untouched"
+    cmp -s "$sdboot" "$dest/systemd-bootx64.efi.new" || die "The new boot manager on $ESP differs from the downloaded one. $untouched"
+    cmp -s "$initramfs" "$dest/initrd.new" || die "The new initramfs on $ESP differs from $initramfs. $untouched"
+    [ "$(cat "$entry.new")" = "$entry_text" ] || die "The new boot entry on $ESP was not written completely. $untouched"
+    check_signed "$dest/vmlinuz.new"
+    check_signed "$dest/systemd-bootx64.efi.new"
+    note "The new files on $ESP are complete, identical to their sources and signed by CachyOS"
+fi
+if [ "$dry" -eq 0 ]; then renaming=1; fi
+run mv -f -- "$dest/initrd.new" "$dest/initrd"
+run mv -f -- "$dest/vmlinuz.new" "$dest/vmlinuz"
+run mv -f -- "$dest/systemd-bootx64.efi.new" "$dest/systemd-bootx64.efi"
+run mv -f -- "$entry.new" "$entry"
+if [ "$dry" -eq 0 ]; then
+    renaming=0
+    pending_on_esp=0
+    sync -f "$dest"
 fi
 if [ ! -e "$ESP/loader/loader.conf" ]; then
     echo "    + write $ESP/loader/loader.conf (default gentoo-eac.conf, timeout 3)"
@@ -229,15 +284,6 @@ if [ ! -e "$ESP/loader/loader.conf" ]; then
     fi
 else
     note "$ESP/loader/loader.conf exists and is left as it is"
-fi
-
-if [ "$dry" -eq 0 ]; then
-    cmp -s "$vmlinuz" "$dest/vmlinuz" || die "The kernel on $ESP differs from the downloaded one."
-    cmp -s "$sdboot" "$dest/systemd-bootx64.efi" || die "The boot manager on $ESP differs from the downloaded one."
-    cmp -s "$initramfs" "$dest/initrd" || die "The initramfs on $ESP differs from $initramfs."
-    check_signed "$dest/vmlinuz"
-    check_signed "$dest/systemd-bootx64.efi"
-    note "Copies on $ESP are identical to the downloads and still signed by CachyOS"
 fi
 
 # ------------------------------------------------ kernel clean-up tools
@@ -323,9 +369,16 @@ else
 fi
 
 say "Firmware boot entry"
-existing=$(efibootmgr 2>/dev/null | grep -i -F "$LOADER" | grep -o -E '^Boot[0-9A-Fa-f]{4}' | head -1 || true)
+existing=$(loader_entries "$partuuid" | head -1)
+if [ -n "$partuuid" ]; then
+    for other in $(loader_entries); do
+        if ! loader_entries "$partuuid" | grep -q -i -x "$other"; then
+            note "Boot$other starts a file of the same name on another partition. It is not used and left as it is."
+        fi
+    done
+fi
 if [ -n "$existing" ]; then
-    note "$existing already points to the EAC boot manager"
+    note "Boot$existing already points to the EAC boot manager on $esp_dev"
 else
     # --create-only: the entry exists but is not put into the boot order, so GRUB stays first.
     run efibootmgr --quiet --create-only --disk "$disk" --part "$part" --label "$LABEL" --loader "$LOADER"
@@ -339,12 +392,18 @@ run install -D -m 0644 "$ca_sbctl" /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.
 echo "    + write $STATE"
 if [ "$dry" -eq 0 ]; then
     install -d /var/lib/eac-gentoo
-    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\nECLEAN_LAYOUT=%s\n' \
-        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" "$eclean_layout" > "$STATE"
+    printf 'KERNEL_RELEASE=%s\nNVIDIA_VERSION=%s\nINSTALLED=%s\nESP=%s\nESP_PARTUUID=%s\nECLEAN_LAYOUT=%s\n' \
+        "$krel" "$nvidia_module" "$(date +%Y-%m-%d)" "$ESP" "$partuuid" "$eclean_layout" > "$STATE"
 fi
 
 older=$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -name '*-cachyos-eac' ! -name "$krel" -printf '%p ' 2>/dev/null || true)
-if [ -n "$older" ]; then
+if [ -n "$older" ] && [ "$dry" -eq 1 ]; then
+    # Nothing was installed, so these still belong to the EAC kernel in use.
+    say "Modules of other EAC kernels are on disk"
+    note "$older"
+    note "Leave them where they are: until the real installation has run, the Fortnite boot still"
+    note "uses the kernel that is installed now. Afterwards the installation says which are left over."
+elif [ -n "$older" ]; then
     say "Modules of older EAC kernels are still on disk"
     if [[ " $older" == *" /usr/lib/modules/$(uname -r) "* ]]; then
         note "/usr/lib/modules/$(uname -r) belongs to the kernel that is running right now."
@@ -360,13 +419,13 @@ if [ "$dry" -eq 1 ]; then
     say "Dry run finished. Nothing was changed."
     if [ "$have_sbverify" -eq 0 ]; then note "Install app-crypt/sbsigntools before the real run."; fi
 else
-    number=$(efibootmgr | grep -i -F "$LOADER" | grep -o -E '^Boot[0-9A-Fa-f]{4}' | head -1 || true)
+    number=$(loader_entries "$partuuid" | head -1)
     say "Done"
     order=$(efibootmgr | sed -n 's/^BootOrder: //p')
-    if [ -n "$number" ] && printf '%s\n' "$order" | tr ',' '\n' | grep -q -i -x "${number#Boot}"; then
-        note "Firmware entry: $number \"$LABEL\". It is in the boot order ($order); the first entry there still starts by default."
+    if [ -n "$number" ] && printf '%s\n' "$order" | tr ',' '\n' | grep -q -i -x "$number"; then
+        note "Firmware entry: Boot$number \"$LABEL\". It is in the boot order ($order); the first entry there still starts by default."
     else
-        note "Firmware entry: ${number:-not found} \"$LABEL\". It is not in the boot order, so your normal boot loader still starts by default."
+        note "Firmware entry: ${number:+Boot}${number:-not found} \"$LABEL\". It is not in the boot order, so your normal boot loader still starts by default."
     fi
     note "Start it once with: sudo $here/eac-entry reboot"
     if [ "$soft_failures" -gt 0 ]; then

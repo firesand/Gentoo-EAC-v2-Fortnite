@@ -4,6 +4,7 @@ epic/
 eac-boot/packages/
 eac-boot/staging/
 eac-boot/staging.previous/
+eac-boot/staging.new/
 
 # Personal notes for one machine (disk IDs, backup paths).
 cachyos-eac-dualboot-plan.md

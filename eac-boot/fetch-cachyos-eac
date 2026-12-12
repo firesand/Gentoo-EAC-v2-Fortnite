@@ -13,8 +13,11 @@
 #
 # It refuses to go ahead when CachyOS's NVIDIA modules need a different driver
 # version than Gentoo has, so the files of a working setup are never replaced by
-# ones that cannot be used. When a different kernel version is unpacked, the
-# previous files are kept in ./staging.previous for going back.
+# ones that cannot be used. The packages are unpacked and checked in
+# ./staging.new and take the place of ./staging only when every check has
+# passed. The files that were there move to ./staging.previous for going back;
+# if they were never installed and ./staging.previous holds the kernel that is
+# installed, that one is kept instead.
 # EAC_NVIDIA_VERSION=x.y.z compares against that driver version instead of the
 # installed one, to check before you upgrade the driver on Gentoo.
 set -euo pipefail
@@ -52,7 +55,8 @@ for tool in curl bsdtar sha256sum openssl modinfo; do
 done
 
 # NVIDIA modules are needed exactly when Gentoo's NVIDIA driver is installed.
-nvidia_gentoo=$(find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null \
+# (A system without any x11-drivers package has no such folder; find then fails, which is fine.)
+nvidia_gentoo=$({ find /var/db/pkg/x11-drivers -maxdepth 1 -name 'nvidia-drivers-*' -printf '%f\n' 2>/dev/null || true; } \
                 | sed -E 's/^nvidia-drivers-//; s/-r[0-9]+$//' | head -1)
 nvidia_gentoo=${EAC_NVIDIA_VERSION:-$nvidia_gentoo}
 case "${EAC_NVIDIA:-auto}" in
@@ -155,50 +159,53 @@ for pkg in "${PACKAGES[@]}"; do
     mv "$target.part" "$target"
 done
 
-say "Unpacking into $staging"
-if [ -e "$staging" ] && [ -n "$(ls -A "$staging" 2>/dev/null)" ] && [ ! -f "$staging/EAC-STAGING-INFO" ]; then
-    die "$staging exists and was not created by this script. Remove it yourself or choose another folder."
-fi
-# Keep the files of a different kernel version, so that it can be installed again.
-if [ -f "$staging/EAC-STAGING-INFO" ]; then
-    old_version=$(sed -n 's/^PACKAGE_VERSION=//p' "$staging/EAC-STAGING-INFO")
-    if [ -n "$old_version" ] && [ "$old_version" != "${version[linux-cachyos-eac]}" ]; then
-        if [ -e "$staging.previous" ] && [ ! -f "$staging.previous/EAC-STAGING-INFO" ]; then
-            die "$staging.previous exists and was not created by this script. Remove it yourself."
-        fi
-        rm -rf -- "$staging.previous"
-        mv -- "$staging" "$staging.previous"
-        note "Kept the previous files ($old_version) in $staging.previous"
+# Unpack beside the files in use, check everything there, and only then put it
+# in their place. Whatever goes wrong before that, the files of a working setup
+# stay as they are, and the next run starts again from the downloaded packages.
+new=$staging.new
+say "Unpacking into $new"
+# A folder this script made: marked while it is being filled, or complete, or
+# (left by an interrupted run of an earlier version) holding an unpacked kernel.
+ours() {
+    [ -f "$1/.eac-unpacking" ] || [ -f "$1/EAC-STAGING-INFO" ] \
+        || compgen -G "$1/usr/lib/modules/*-cachyos-eac" >/dev/null
+}
+for folder in "$staging" "$staging.previous" "$new"; do
+    if [ -e "$folder" ] && [ -n "$(ls -A "$folder" 2>/dev/null)" ] && ! ours "$folder"; then
+        die "$folder exists and was not created by this script. Remove it yourself or choose another folder."
     fi
-fi
-rm -rf -- "$staging"
-mkdir -p "$staging"
+done
+rm -rf -- "$new"
+mkdir -p "$new"
+: > "$new/.eac-unpacking"
+in_place=0
+trap 'if [ "$in_place" -eq 0 ]; then rm -rf -- "$new"; fi' EXIT
 for pkg in "${PACKAGES[@]}"; do
-    bsdtar -xf "$pkgdir/${file[$pkg]}" -C "$staging" --no-same-owner \
+    bsdtar -xf "$pkgdir/${file[$pkg]}" -C "$new" --no-same-owner \
         --exclude .BUILDINFO --exclude .MTREE --exclude .PKGINFO --exclude .INSTALL
 done
 
-mapfile -t releases < <(find "$staging/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+mapfile -t releases < <(find "$new/usr/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
 [ "${#releases[@]}" -eq 1 ] || die "Expected one kernel in the packages, found: ${releases[*]:-none}"
 krel=${releases[0]}
-moddir=$staging/usr/lib/modules/$krel
+moddir=$new/usr/lib/modules/$krel
 vmlinuz=$moddir/vmlinuz
-sdboot=$staging/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed
-ca=$staging/usr/share/cachyos-eac/cachyos-eac-ca.crt
-for needed in "$vmlinuz" "$sdboot" "$ca" "$staging/usr/share/cachyos-eac/cachyos-eac-ca.der" \
-              "$staging/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der"; do
-    [ -f "$needed" ] || die "Missing in the packages: ${needed#"$staging"/}"
+sdboot=$new/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed
+ca=$new/usr/share/cachyos-eac/cachyos-eac-ca.crt
+for needed in "$vmlinuz" "$sdboot" "$ca" "$new/usr/share/cachyos-eac/cachyos-eac-ca.der" \
+              "$new/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der"; do
+    [ -f "$needed" ] || die "Missing in the packages: ${needed#"$new"/}"
 done
 nvidia_ko=$moddir/extramodules/nvidia.ko.zst
 if [ "$want_nvidia" -eq 1 ] && [ ! -f "$nvidia_ko" ]; then
-    die "Missing in the packages: ${nvidia_ko#"$staging"/}"
+    die "Missing in the packages: ${nvidia_ko#"$new"/}"
 fi
 
 say "Checking the certificate"
 fingerprint=$(openssl x509 -in "$ca" -noout -fingerprint -sha256 | cut -d= -f2)
 [ "$fingerprint" = "$CA_FINGERPRINT" ] \
     || die "The certificate in the package has fingerprint $fingerprint, not the expected $CA_FINGERPRINT. Do not use these files."
-cmp -s <(openssl x509 -in "$ca" -outform DER) "$staging/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der" \
+cmp -s <(openssl x509 -in "$ca" -outform DER) "$new/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der" \
     || die "The certificate copies inside the package differ from each other."
 note "CachyOS EAC CA: fingerprint matches the one published in CachyOS's GitHub sources"
 note "$(openssl x509 -in "$ca" -noout -subject -enddate | tr '\n' ' ')"
@@ -206,8 +213,8 @@ note "$(openssl x509 -in "$ca" -noout -subject -enddate | tr '\n' ' ')"
 say "Checking the Secure Boot signatures"
 if command -v sbverify >/dev/null; then
     for signed in "$vmlinuz" "$sdboot"; do
-        sbverify --cert "$ca" "$signed" >/dev/null 2>&1 || die "${signed#"$staging"/} is not signed by the CachyOS EAC CA."
-        note "${signed#"$staging"/}: signed by the CachyOS EAC CA"
+        sbverify --cert "$ca" "$signed" >/dev/null 2>&1 || die "${signed#"$new"/} is not signed by the CachyOS EAC CA."
+        note "${signed#"$new"/}: signed by the CachyOS EAC CA"
     done
 else
     note "sbverify is not installed yet (app-crypt/sbsigntools), so the signatures were not checked here."
@@ -225,20 +232,45 @@ else
     note "NVIDIA:                      not used on this system"
 fi
 
+if [ "$want_nvidia" -eq 1 ] && [ "$nvidia_module" != "$nvidia_gentoo" ]; then
+    echo
+    echo "The NVIDIA versions differ. The modules and Gentoo's driver must be exactly the same" >&2
+    echo "version, so install x11-drivers/nvidia-drivers-$nvidia_module on Gentoo first" >&2
+    echo "(or wait until CachyOS builds for ${nvidia_gentoo:-your version})." >&2
+    echo "Your current files in $staging were left as they are." >&2
+    exit 3
+fi
+
 {
     echo "KERNEL_RELEASE=$krel"
     echo "PACKAGE_VERSION=${version[linux-cachyos-eac]}"
     echo "NVIDIA_VERSION=$nvidia_module"
     echo "FETCHED=$(date +%Y-%m-%d)"
-} > "$staging/EAC-STAGING-INFO"
+} > "$new/EAC-STAGING-INFO"
 
-if [ "$want_nvidia" -eq 1 ] && [ "$nvidia_module" != "$nvidia_gentoo" ]; then
-    echo
-    echo "The NVIDIA versions differ. The modules and Gentoo's driver must be exactly the same" >&2
-    echo "version, so install x11-drivers/nvidia-drivers-$nvidia_module on Gentoo first" >&2
-    echo "(or wait until CachyOS builds for ${nvidia_gentoo:-your version}). install-eac-boot refuses until they match." >&2
-    exit 3
+# Every check has passed. What was in ./staging is kept for going back, with one
+# exception: ./staging.previous must not lose the kernel that is installed to a
+# kernel that never was.
+say "Putting the files in place"
+current=$(sed -n 's/^KERNEL_RELEASE=//p' "$staging/EAC-STAGING-INFO" 2>/dev/null || true)
+kept=$(sed -n 's/^KERNEL_RELEASE=//p' "$staging.previous/EAC-STAGING-INFO" 2>/dev/null || true)
+if [ -e "$staging" ]; then
+    if [ -z "$current" ] || [ "$current" = "$krel" ]; then
+        rm -rf -- "$staging"        # the same kernel again, or an unpacking that never finished
+    elif [ -n "$installed_kernel" ] && [ "$current" != "$installed_kernel" ] && [ "$kept" = "$installed_kernel" ]; then
+        rm -rf -- "$staging"
+        note "Dropped the files of $current, which was never installed."
+        note "$staging.previous still holds the kernel that is installed ($kept)."
+    else
+        rm -rf -- "$staging.previous"
+        mv -- "$staging" "$staging.previous"
+        note "Kept the files of $current in $staging.previous"
+    fi
 fi
+rm -f -- "$new/.eac-unpacking"
+mv -- "$new" "$staging"
+in_place=1
+
 say "Done. The files are ready in $staging. Next: ./install-eac-boot --dry-run"
 if [ -f "$staging.previous/EAC-STAGING-INFO" ]; then
     note "To go back to the previous kernel later: sudo EAC_STAGING=$staging.previous $here/install-eac-boot"
