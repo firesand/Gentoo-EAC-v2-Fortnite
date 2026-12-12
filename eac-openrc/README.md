@@ -42,9 +42,11 @@ Tested with `./tests/selftest.py` (61 checks, all passing), using a stand-in for
 - `eac-activate --check` reports a unit file that lacks a setting, where systemd's default for it differs from what the adapter does.
 - `uninstall.sh` removes the settings file only if it is still the one `install.sh` puts there.
 
+With Epic's real service, on one machine: on 2026-12-04 Epic's setup program installed here, its `verify-installation` check returned exit code 0, and Fortnite ran with the service that the adapter starts on demand. On 2026-12-12 the adapter was replaced by the version that sets the socket's blocking mode at every start, the OpenRC service was restarted, and Fortnite ran with it as well.
+
 Not tested yet:
 
-- Epic's service with a game attached. On 2026-12-04 Epic's setup program installed here, its `verify-installation` check returned exit code 0, and the adapter started Epic's real service on demand; no game has used it yet.
+- A second start of Epic's real service by the same adapter, which is the case the blocking-mode change is for. That was tried with the stand-in only; whether it happened during those game sessions was not looked at.
 - `systemctl` calls other than the three an install makes (`daemon-reload`, `start easyanticheat_eos.socket`, `--quiet stop easyanticheat_eos.service`, taken from Epic's own log). An update or an uninstall may make others.
 - What Epic's program uses `systemd-run` for. If it is needed, the system log will show the call.
 - How a game starts its own copy of Epic's setup program from inside the launcher, and whether that copy finds the library and the stand-in.
