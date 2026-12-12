@@ -300,8 +300,8 @@ class Window(QtWidgets.QMainWindow):
                      "which selects that entry for the next start and then restarts.")
         steps.addStretch(1)
         self._button(steps, "fullcheck", "Full check", self.do_full_check, root=True, tip=
-                     "Runs eac-check as administrator, which adds the checks of the boot chain\n"
-                     "(signatures, enrolled certificate, what verified this boot). Changes nothing.")
+                     "Runs eac-check as administrator, which adds the checks that need root: the boot files\n"
+                     "on the EFI partition, the enrolled certificate and what verified this boot. Changes nothing.")
         more = QtWidgets.QToolButton()
         more.setText("More")
         more.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -422,12 +422,15 @@ class Window(QtWidgets.QMainWindow):
             env["EAC_ESP"] = self.facts["esp"]
         return env
 
-    def failures(self, section=None):
+    def with_status(self, status, section=None):
         found = []
         for title, items in self.checks or []:
             if section is None or title == section:
-                found += [item for item in items if item["status"] == "FAIL"]
+                found += [item for item in items if item["status"] == status]
         return found
+
+    def failures(self, section=None):
+        return self.with_status("FAIL", section)
 
     def advice(self):
         """(level, title, detail, key of the button to press next) from what is known."""
@@ -477,7 +480,7 @@ class Window(QtWidgets.QMainWindow):
         broken = self.failures("Installed files")
         if broken:
             text = broken[0]["text"] + ". "
-            if staged == installed:
+            if staged_fits:
                 return ("error", "Repair needed", text + "Press step 3, Install: it puts every file back.", "install")
             return ("error", "Repair needed", text + "Press step 2, Download, then step 3, Install.", "download")
 
@@ -508,10 +511,20 @@ class Window(QtWidgets.QMainWindow):
                     "Could not ask CachyOS whether there is a newer kernel%s. What is installed keeps working. "
                     "Press step 1 to try again." % reason, "list")
 
+        if self.checks is not None and not self.checks:
+            return ("warn", "The checks gave no report",
+                    "eac-check printed nothing that could be read, so the state of the Fortnite boot is not known. "
+                    "Press Full check, or run eac-boot/eac-check in a terminal to see why.", "fullcheck")
+
         newest = "EAC kernel %s is installed and is the one CachyOS offers. " % short(installed)
         if not in_eac:
+            unseen = ""
+            if self.with_status("SKIP", "Installed files"):
+                unseen = (" The boot files on the EFI partition were not looked at, because that needs the "
+                          "password; Full check includes them.")
             return ("ok", "Up to date",
-                    newest + "You are in your normal Gentoo boot. Press step 4 when you want to play.", "reboot")
+                    newest + "You are in your normal Gentoo boot. Press step 4 when you want to play." + unseen,
+                    "reboot")
         if running != installed:
             return ("todo", "Restart to use the new kernel",
                     "%s is installed, but this session still runs %s. Press step 4, Restart into Gentoo EAC, "
@@ -520,10 +533,15 @@ class Window(QtWidgets.QMainWindow):
         if failed:
             return ("warn", "%d check(s) failed in this boot" % len(failed),
                     "The first one: %s. The list below has all of them." % failed[0]["text"], None)
-        if self.checks is not None and not self.checks_full:
+        if not self.checks_full:
             return ("ok", "Up to date, and in the Fortnite boot",
                     newest + "The checks that need no password passed. Press Full check to verify the boot "
-                    "chain as well.", "fullcheck")
+                    "files and the boot chain as well.", "fullcheck")
+        skipped = self.with_status("SKIP")
+        if skipped:
+            return ("info", "Up to date, but %d check(s) could not be run" % len(skipped),
+                    newest + "Not checked: %s. Until it is, this window cannot say that everything is ready."
+                    % skipped[0]["text"], None)
         return ("ok", "Up to date and ready to play", newest + "You are in the Fortnite boot.", None)
 
     # ---------------------------------------------------------------- display
@@ -643,12 +661,16 @@ class Window(QtWidgets.QMainWindow):
                 if item["status"] in count:
                     count[item["status"]] += 1
         summary = "%d passed · %d failed" % (count["OK"], count["FAIL"])
+        if not self.checks:
+            summary = "eac-check gave no report"
         in_eac = self.facts["running"].endswith(EAC_SUFFIX)
         if count["FAIL"] and not in_eac:
             here = len(self.failures("Installed files")) + len(self.failures("Easy Anti-Cheat service"))
             summary += (" (%d of them about the Fortnite boot's files or the service)" % here if here
                         else " (all about the boot running now, not the Fortnite boot)")
-        if count["SKIP"]:
+        if count["SKIP"] and self.checks_full:
+            summary += " · %d skipped (the lines say what each one needs)" % count["SKIP"]
+        elif count["SKIP"]:
             summary += " · %d skipped (they need the password: press Full check)" % count["SKIP"]
         kind = "full report" if self.checks_full else "without the password"
         self.checks_title.setText("<b>Checks</b> (%s): %s" % (kind, html.escape(summary)))
@@ -656,8 +678,8 @@ class Window(QtWidgets.QMainWindow):
         if not in_eac:
             parts.append("<p><i>You are in your normal Gentoo boot. Firmware, Kernel, IOMMU, NVIDIA and Boot chain "
                          "describe the boot that is running now, so failures there say nothing about the Fortnite "
-                         "boot: look at them again after restarting into it. Installed files and the service "
-                         "can be judged from here.</i></p>")
+                         "boot: look at them again after restarting into it. Installed files, which include the "
+                         "boot files on the EFI partition, and the service can be judged from here.</i></p>")
         for title, items in self.checks:
             parts.append("<p style='margin-bottom:2px;'><b>%s</b></p><table cellspacing='0' cellpadding='2'>"
                          % html.escape(title))

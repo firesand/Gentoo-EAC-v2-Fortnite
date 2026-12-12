@@ -40,7 +40,7 @@ Opening the window runs `eac-check`, `eac-entry show` and `fetch-cachyos-eac --l
 | EAC kernel | The kernel that is running, the EAC kernel that is installed, the one that is downloaded, the one CachyOS offers, and the one kept for going back. |
 | NVIDIA driver | The driver version on Gentoo, and the version each EAC kernel's modules are built for, marked "matches" or "does not match". It also names the `package.mask` file that holds the driver at its version, if there is one. |
 | Starting it | The firmware boot entry, the boot order and whether Gentoo EAC is first in it, and the free space on the EFI partition. The installer wants about 390 MB free there. |
-| Checks | The report of `eac-check`, with a count of what passed, failed and was skipped. |
+| Checks | The report of `eac-check`, with a count of what passed, failed and was skipped. "Installed files" covers the boot files on the EFI partition, which can be read only with the password on most systems. |
 | Output | What the last command printed. |
 
 ## The buttons
@@ -51,7 +51,7 @@ Opening the window runs `eac-check`, `eac-entry show` and `fetch-cachyos-eac --l
 | **2 Download** | `fetch-cachyos-eac` | no | Only `eac-boot/packages` and `eac-boot/staging`. |
 | **3 Install** | `install-eac-boot` | yes | The EAC kernel, its start-up image and its boot entry. GRUB, your own kernels and the boot order are not touched. |
 | **4 Restart into Gentoo EAC** | `eac-entry reboot` | yes | Selects Gentoo EAC for the next start, then restarts five seconds later. |
-| **Full check** | `eac-check` | yes | Nothing. It adds the checks of the boot chain, which need root. |
+| **Full check** | `eac-check` | yes | Nothing. It adds the checks that need root: the boot files on the EFI partition, the enrolled certificate and what verified this boot. |
 
 The **More** menu:
 
@@ -70,6 +70,7 @@ How they behave:
 - Install, Go back and Restart ask a question first, then for the password. Closing the password prompt means nothing is done.
 - A step that runs with administrator rights cannot be stopped from the window, and the window does not close while one runs. The restart question is the only place to stop a restart. A download can be stopped with the Stop button at the bottom.
 - The commands write into a file that the window reads, and not to the window itself, so that an installation that has started can finish even if the window is lost.
+- The line at the top says "ready to play" only in the Fortnite boot, after a Full check in which nothing failed and nothing was skipped. A failure under "Installed files" always reads "Repair needed", from either boot.
 
 ## An update, step by step
 
@@ -112,8 +113,8 @@ The scripts' settings `EAC_ESP`, `EAC_LABEL` and `EAC_CMDLINE_BASE` are handed o
 
 The main README's "What was tested" has the account for the tested machine. In short:
 
-- **Used for real, on one machine (Plasma 6 on Wayland, PyQt6):** opening the window, which checks for updates; Download; Install and Full check, each with the password prompt; and the comparison behind the NVIDIA driver question. That was one update, from 7.3.7-2 to 7.3.7-3, after which Fortnite ran.
-- **Tried only against stand-in scripts:** Restart into Gentoo EAC, Go back to the previous kernel, the preview, stopping a download, a closed or refused password prompt, a failing installation, the two NVIDIA mismatch cases, no network connection, a system with nothing set up, and PySide6 in place of PyQt6. The three changes made after that run (shorter paths in the output, settings shown in the command line, and wrapped long lines) were checked by starting the window with both toolkits.
+- **Used for real, on one machine (Plasma 6 on Wayland, PyQt6):** opening the window, which checks for updates; Download; Install and Full check, each with the password prompt; and the comparison behind the NVIDIA driver question. That was one update, from 7.3.7-2 to 7.3.7-3, after which Fortnite ran. On 2026-12-12, after the changes that followed a review of the code, Install again (repair) was used once, and the machine started the Fortnite boot from the files it wrote, where the full check passed.
+- **Tried only against stand-in scripts:** everything in `tests/selftest.py`, which opens the window without a screen and runs 36 checks with each of PyQt6 and PySide6. It covers a whole update, Restart into Gentoo EAC, Go back to the previous kernel, the preview, stopping a download, a closed or refused password prompt, a failing installation, the two NVIDIA mismatch cases, no network connection, a system with nothing set up, missing boot files or modules, a Full check that had to skip something, and an empty report.
 - **Not tried at all:** other desktops and polkit agents, losing the window in the middle of an installation, an EFI partition elsewhere than `/boot/efi`, and the handing-on of `EAC_ESP`, `EAC_LABEL` and `EAC_CMDLINE_BASE`.
 
 ## Messages you may see
