@@ -148,6 +148,7 @@ def parse_list(text):
         "compared_with": find(r"^\s*NVIDIA driver on Gentoo:\s*(.+)$"),
         "result": find(r"^\s*Result:\s*(.+)$"),
         "total": find(r"^\s*Total download:\s*(.+)$"),
+        "partial": bool(re.search(r"^\s*Not every repository could be read", text, re.M)),
     }
     if not re.fullmatch(r"[0-9][0-9.]*", offer["nvidia_needed"]):
         offer["nvidia_needed"] = ""        # "not stated in the index", or no NVIDIA here
@@ -517,6 +518,9 @@ class Window(QtWidgets.QMainWindow):
                     "Press Full check, or run eac-boot/eac-check in a terminal to see why.", "fullcheck")
 
         newest = "EAC kernel %s is installed and is the one CachyOS offers. " % short(installed)
+        if offer.get("partial"):
+            newest = ("EAC kernel %s is installed, and no newer one was found. One of CachyOS's repositories could "
+                      "not be read, though, so there may be one. " % short(installed))
         if not in_eac:
             unseen = ""
             if self.with_status("SKIP", "Installed files"):

@@ -39,6 +39,7 @@ echo "    NVIDIA driver on Gentoo:       $gentoo"
 if [ "$needed" != "$gentoo" ]; then echo "    Result: NOT usable yet. Gentoo needs x11-drivers/nvidia-drivers-$needed first"
 elif [ "$installed" = "$offered-cachyos-eac" ]; then echo "    Result: you already have this kernel. Nothing to update."
 else echo "    Result: this kernel fits this system and can be installed."; fi
+if [ -e "$ctl/partial" ]; then echo "    Not every repository could be read, so CachyOS may offer a newer kernel than is shown here."; fi
 if [ "${1:-}" = --list ]; then echo "    Nothing was downloaded (--list)."; exit 0; fi
 if [ "$needed" != "$gentoo" ]; then echo "Stopped before downloading." >&2; exit 3; fi
 echo; echo "==> Downloading and checking the packages"
@@ -314,6 +315,12 @@ def run_with(toolkit, work):
     reset(offered="7.3.7-2", problem="modules")
     w = opened_window()
     check("missing modules mean repair", title(w) == "Repair needed" and bold(w) == ["install"], title(w))
+    w.close()
+    reset(offered="7.3.7-2", running="7.3.7-cachyos-dist"); put("partial")
+    w = opened_window()
+    check("a repository that could not be read is mentioned, and the kernel is not called the newest",
+          "could not be read" in w.banner_detail.text() and "is the one CachyOS offers" not in w.banner_detail.text(),
+          w.banner_detail.text())
     w.close()
 
     reset(offered="7.3.7-2")

@@ -20,10 +20,22 @@
 # installed, that one is kept instead.
 # EAC_NVIDIA_VERSION=x.y.z compares against that driver version instead of the
 # installed one, to check before you upgrade the driver on Gentoo.
+# EAC_MIRROR names another mirror (the address that ends in /repo), and EAC_REPOS
+# other repositories on it, as "folder/name folder/name".
 set -euo pipefail
 export LC_ALL=C
 
-MIRROR=${EAC_MIRROR:-https://mirror.cachyos.org/repo/x86_64/cachyos}
+MIRROR=${EAC_MIRROR:-https://mirror.cachyos.org/repo}
+MIRROR=${MIRROR%/}
+MIRROR=${MIRROR%/x86_64/cachyos}        # the earlier meaning of EAC_MIRROR: the generic repository itself
+# The repositories that are read. CachyOS builds the EAC kernel once, as a plain
+# x86_64 package, and lists it in several repositories. They do not all get it
+# at the same time: on 2026-12-17 the generic one still had 7.3.7-3 while the
+# x86-64-v3 one listed 7.3.9-1. So each package is taken from the repository
+# that lists the newest build of it; where two list the same one, the first
+# wins. Only builds for x86_64 or for any machine are taken, never one made for
+# newer processors only, so the kernel starts on every x86_64 machine.
+read -r -a REPOS <<< "${EAC_REPOS:-x86_64/cachyos x86_64_v3/cachyos-v3}"
 PACKAGES=(linux-cachyos-eac systemd-boot-cachyos-signed cachyos-eac-signing-key)
 NVIDIA_PACKAGE=linux-cachyos-eac-nvidia-open    # for GTX 16 / RTX 20 series and newer
 
@@ -69,36 +81,71 @@ if [ "$want_nvidia" -eq 1 ]; then
     PACKAGES+=("$NVIDIA_PACKAGE")
 fi
 
-# One field of a package's entry in the repository index.
+# One field of a package's entry in a repository index.
 field() {
-    bsdtar -xOf "$pkgdir/cachyos.db" "$1" | awk -v want="%$2%" '$0 == want { getline; print; exit }'
+    bsdtar -xOf "$1" "$2" | awk -v want="%$3%" '$0 == want { getline; print; exit }'
+}
+# Whether version $1 is newer than version $2.
+newer() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]
 }
 
-say "Reading CachyOS's package index"
+say "Reading CachyOS's package indexes"
 mkdir -p "$pkgdir"
-curl -fsSL --retry 3 --connect-timeout 20 -o "$pkgdir/cachyos.db.part" "$MIRROR/cachyos.db" \
-    || die "Could not download the package index from $MIRROR."
-mv "$pkgdir/cachyos.db.part" "$pkgdir/cachyos.db"
+readable=()
+for repo in "${REPOS[@]}"; do
+    [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "Unexpected repository name: $repo"
+    db=$pkgdir/${repo##*/}.db
+    # The mirror answers for a file it does not have with a web page, not with an
+    # error, so what arrived is only kept if it can be read as an index.
+    if curl -fsSL --retry 3 --connect-timeout 20 -o "$db.part" "$MIRROR/$repo/${repo##*/}.db" \
+            && bsdtar -tf "$db.part" >/dev/null 2>&1; then
+        mv "$db.part" "$db"
+        readable+=("$repo")
+    else
+        rm -f "$db.part"
+        note "The index of $repo could not be read; that repository is left out."
+    fi
+done
+[ "${#readable[@]}" -gt 0 ] || die "Could not download the package index from $MIRROR."
 
-declare -A file version size sum
+declare -A file version size sum from entry_of
 total=0
 for pkg in "${PACKAGES[@]}"; do
-    entry=$(bsdtar -tf "$pkgdir/cachyos.db" | grep -E "^${pkg}-[0-9][^/]*/desc\$" || true)
-    [ "$(printf '%s\n' "$entry" | grep -c .)" -eq 1 ] || die "Expected exactly one $pkg in the index, found: ${entry:-none}"
-    file[$pkg]=$(field "$entry" FILENAME)
-    version[$pkg]=$(field "$entry" VERSION)
-    size[$pkg]=$(field "$entry" CSIZE)
-    sum[$pkg]=$(field "$entry" SHA256SUM)
+    from[$pkg]=""
+    for repo in "${readable[@]}"; do
+        db=$pkgdir/${repo##*/}.db
+        entry=$(bsdtar -tf "$db" | grep -E "^${pkg}-[0-9][^/]*/desc\$" || true)
+        [ -n "$entry" ] || continue
+        [ "$(printf '%s\n' "$entry" | grep -c .)" -eq 1 ] || die "Expected one $pkg in the index of $repo, found: $entry"
+        candidate=$(field "$db" "$entry" VERSION)
+        arch=$(field "$db" "$entry" ARCH)
+        case "$arch" in
+            x86_64|any) ;;
+            *)  note "$pkg $candidate in $repo is built for ${arch:-an unnamed architecture} only and is left out."
+                continue ;;
+        esac
+        if [ -z "${from[$pkg]}" ] || newer "$candidate" "${version[$pkg]}"; then
+            from[$pkg]=$repo
+            entry_of[$pkg]=$entry
+            version[$pkg]=$candidate
+            file[$pkg]=$(field "$db" "$entry" FILENAME)
+            size[$pkg]=$(field "$db" "$entry" CSIZE)
+            sum[$pkg]=$(field "$db" "$entry" SHA256SUM)
+        fi
+    done
+    [ -n "${from[$pkg]}" ] || die "$pkg was not found in the index of: ${readable[*]}"
     [[ "${file[$pkg]}" =~ ^[A-Za-z0-9._+-]+\.pkg\.tar\.zst$ ]] || die "Unexpected file name for $pkg: ${file[$pkg]}"
     [[ "${sum[$pkg]}" =~ ^[0-9a-f]{64}$ ]] || die "No usable checksum for $pkg in the index."
+    [[ "${size[$pkg]}" =~ ^[0-9]+$ ]] || die "No usable size for $pkg in the index."
     total=$((total + size[$pkg]))
-    printf '    %-34s %-12s %6d MB\n' "$pkg" "${version[$pkg]}" "$(( (size[$pkg] + 524288) / 1048576 ))"
+    printf '    %-34s %-12s %6d MB   %s\n' "$pkg" "${version[$pkg]}" "$(( (size[$pkg] + 524288) / 1048576 ))" "${from[$pkg]}"
 done
 note "Total download: $(( (total + 524288) / 1048576 )) MB"
 
 # The NVIDIA modules only load into the exact kernel build they were made for.
 if [ "$want_nvidia" -eq 1 ] && [ "${version[linux-cachyos-eac]}" != "${version[$NVIDIA_PACKAGE]}" ]; then
-    die "The kernel (${version[linux-cachyos-eac]}) and the NVIDIA modules (${version[$NVIDIA_PACKAGE]}) differ. The mirror is probably mid-update; try again later."
+    die "The kernel (${version[linux-cachyos-eac]}, from ${from[linux-cachyos-eac]}) and the NVIDIA modules (${version[$NVIDIA_PACKAGE]}, from ${from[$NVIDIA_PACKAGE]}) differ. The mirror is probably mid-update; try again later."
 fi
 if [ "$want_nvidia" -eq 0 ]; then
     note "No NVIDIA modules: x11-drivers/nvidia-drivers is not installed (or EAC_NVIDIA=no)."
@@ -107,8 +154,7 @@ fi
 # Compare with this system before anything is downloaded or replaced.
 nvidia_needed=""
 if [ "$want_nvidia" -eq 1 ]; then
-    nvidia_entry=$(bsdtar -tf "$pkgdir/cachyos.db" | grep -E "^${NVIDIA_PACKAGE}-[0-9][^/]*/desc\$" || true)
-    nvidia_needed=$(bsdtar -xOf "$pkgdir/cachyos.db" "$nvidia_entry" \
+    nvidia_needed=$(bsdtar -xOf "$pkgdir/${from[$NVIDIA_PACKAGE]##*/}.db" "${entry_of[$NVIDIA_PACKAGE]}" \
         | awk '/^%DEPENDS%$/ { on = 1; next } /^%/ { on = 0 } on && /^nvidia-utils=/ { sub(/^nvidia-utils=/, ""); print; exit }')
 fi
 installed_kernel=$(sed -n 's/^KERNEL_RELEASE=//p' /var/lib/eac-gentoo/state 2>/dev/null || true)
@@ -133,6 +179,9 @@ elif [ "$installed_kernel" = "$offered_kernel" ]; then
 else
     note "Result: this kernel fits this system and can be installed."
 fi
+if [ "${#readable[@]}" -lt "${#REPOS[@]}" ]; then
+    note "Not every repository could be read, so CachyOS may offer a newer kernel than is shown here."
+fi
 
 if [ "$list_only" -eq 1 ]; then
     note "Nothing was downloaded (--list)."
@@ -152,7 +201,7 @@ for pkg in "${PACKAGES[@]}"; do
         continue
     fi
     note "${file[$pkg]}"
-    curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$target.part" "$MIRROR/${file[$pkg]}" \
+    curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$target.part" "$MIRROR/${from[$pkg]}/${file[$pkg]}" \
         || die "Download of ${file[$pkg]} failed."
     echo "${sum[$pkg]}  $target.part" | sha256sum -c --status \
         || die "${file[$pkg]} does not match the checksum in the index. The partial file is kept as $target.part."

@@ -84,6 +84,7 @@ STAND_INS = {
             '    case "$1" in -o) out=$2; shift ;; --retry|--connect-timeout) shift ;; -*) ;; *) url=$1 ;; esac\n'
             '    shift\n'
             'done\n'
+            'echo "curl $url" >> "$LOG"\n'
             'if [ -e "$FIX/offline" ]; then exit 6; fi\n'
             'cp "$MIRROR/$(basename "$url")" "$out"\n',
     "mv": 'for last; do :; done\n'
@@ -202,43 +203,59 @@ class Sandbox:
         return lines
 
     # ---- the made-up mirror
-    def publish(self, version, nvidia=None, ca=None, signed=True):
-        """Put one EAC kernel on the mirror, as the only one it offers."""
+    def publish(self, version, nvidia=None, ca=None, signed=True, v3=None, v3_nvidia=None, v3_arch="x86_64"):
+        """Put one EAC kernel into the mirror's generic repository, with the boot manager
+        and the key, and optionally another kernel into its x86-64-v3 repository.  Both
+        repositories keep their files in one folder here; the stand-in for curl goes by
+        the file name and records the whole address."""
         ca = ca or self.ca
-        krel = f"{version}-cachyos-eac"
-        mark = b"SIGNED " if signed else b"plain  "
-        packages = {
-            "linux-cachyos-eac": (version, {f"usr/lib/modules/{krel}/vmlinuz": mark + b"kernel " + krel.encode(),
-                                            f"usr/lib/modules/{krel}/kernel/README": b"modules of " + krel.encode()}, ""),
-            "systemd-boot-cachyos-signed": ("262.2_1-1", {
-                "usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed": b"SIGNED boot manager"}, ""),
-            "cachyos-eac-signing-key": ("1-2", {
-                "usr/share/cachyos-eac/cachyos-eac-ca.crt": ca["crt"],
-                "usr/share/cachyos-eac/cachyos-eac-ca.der": ca["der"],
-                "var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der": ca["der"]}, ""),
-        }
-        if nvidia:
-            packages["linux-cachyos-eac-nvidia-open"] = (version, {
-                f"usr/lib/modules/{krel}/extramodules/nvidia.ko.zst": nvidia.encode()},
-                f"%DEPENDS%\nlinux-cachyos-eac={version}\nnvidia-utils={nvidia}\n\n")
+
+        def kernel(pkgver, driver, arch):
+            krel = f"{pkgver}-cachyos-eac"
+            mark = b"SIGNED " if signed else b"plain  "
+            found = {"linux-cachyos-eac": (pkgver, arch, {
+                f"usr/lib/modules/{krel}/vmlinuz": mark + b"kernel " + krel.encode(),
+                f"usr/lib/modules/{krel}/kernel/README": b"modules of " + krel.encode()}, "")}
+            if driver:
+                found["linux-cachyos-eac-nvidia-open"] = (pkgver, arch, {
+                    f"usr/lib/modules/{krel}/extramodules/nvidia.ko.zst": driver.encode()},
+                    f"%DEPENDS%\nlinux-cachyos-eac={pkgver}\nnvidia-utils={driver}\n\n")
+            return found
+
+        generic = kernel(version, nvidia, "x86_64")
+        generic["systemd-boot-cachyos-signed"] = ("262.2_1-1", "x86_64", {
+            "usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed": b"SIGNED boot manager"}, "")
+        generic["cachyos-eac-signing-key"] = ("1-2", "any", {
+            "usr/share/cachyos-eac/cachyos-eac-ca.crt": ca["crt"],
+            "usr/share/cachyos-eac/cachyos-eac-ca.der": ca["der"],
+            "var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der": ca["der"]}, "")
+        other = kernel(v3, v3_nvidia, v3_arch) if v3 else {}
+        other["some-other-package"] = ("1.0-1", "x86_64_v3", {"usr/share/doc/other": b"not ours"}, "")
+
         shutil.rmtree(self.mirror)
         os.makedirs(self.mirror)
-        with tarfile.open(os.path.join(self.mirror, "cachyos.db"), "w") as index:
-            for name, (pkgver, files, extra) in packages.items():
-                filename = f"{name}-{pkgver}-x86_64.pkg.tar.zst"
-                package = os.path.join(self.mirror, filename)
-                with tarfile.open(package, "w") as tar:
-                    for member, data in files.items():
-                        info = tarfile.TarInfo(member)
-                        info.size = len(data)
-                        tar.addfile(info, io.BytesIO(data))
-                desc = (f"%FILENAME%\n{filename}\n\n%NAME%\n{name}\n\n%VERSION%\n{pkgver}\n\n"
-                        f"%CSIZE%\n{os.path.getsize(package)}\n\n"
-                        f"%SHA256SUM%\n{hashlib.sha256(read(package)).hexdigest()}\n\n{extra}").encode()
-                info = tarfile.TarInfo(f"{name}-{pkgver}/desc")
-                info.size = len(desc)
-                index.addfile(info, io.BytesIO(desc))
-        return krel
+        for index, packages in (("cachyos.db", generic), ("cachyos-v3.db", other)):
+            with tarfile.open(os.path.join(self.mirror, index), "w") as tar_index:
+                for name, (pkgver, arch, files, extra) in packages.items():
+                    filename = f"{name}-{pkgver}-{arch}.pkg.tar.zst"
+                    package = os.path.join(self.mirror, filename)
+                    with tarfile.open(package, "w") as tar:
+                        for member, data in files.items():
+                            info = tarfile.TarInfo(member)
+                            info.size = len(data)
+                            tar.addfile(info, io.BytesIO(data))
+                    desc = (f"%FILENAME%\n{filename}\n\n%NAME%\n{name}\n\n%VERSION%\n{pkgver}\n\n"
+                            f"%CSIZE%\n{os.path.getsize(package)}\n\n"
+                            f"%SHA256SUM%\n{hashlib.sha256(read(package)).hexdigest()}\n\n"
+                            f"%ARCH%\n{arch}\n\n{extra}").encode()
+                    info = tarfile.TarInfo(f"{name}-{pkgver}/desc")
+                    info.size = len(desc)
+                    tar_index.addfile(info, io.BytesIO(desc))
+        return f"{v3 or version}-cachyos-eac" if v3 and v3_arch == "x86_64" else f"{version}-cachyos-eac"
+
+    def fetched(self):
+        """The addresses the download script asked for since the last look."""
+        return [line.split(" ", 1)[1] for line in self.calls() if line.startswith("curl ")]
 
     # ---- what is there
     def staged(self, folder="staging"):
@@ -330,6 +347,89 @@ def test_download(work):
     code, out = box.run("fetch-cachyos-eac", uid=1000)
     check("download: a kernel built for the installed NVIDIA driver is taken",
           code == 0 and box.staged() == e and "NVIDIA modules built for:    550.1" in out, f"exit {code}\n{out}")
+
+
+def test_repositories(work):
+    box = Sandbox(work, "repositories")
+    newer = box.publish("7.1.0-1", v3="7.2.0-1")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: a newer build that only the x86-64-v3 repository lists is the one offered",
+          code == 0 and "EAC kernel CachyOS offers:   " + newer in out and "x86_64_v3/cachyos-v3" in out, f"exit {code}\n{out}")
+    box.calls()
+    code, out = box.run("fetch-cachyos-eac", uid=1000)
+    asked = box.fetched()
+    check("repositories: the kernel comes from that repository, key and boot manager from the generic one",
+          code == 0 and box.staged() == newer
+          and any(url.endswith("/x86_64_v3/cachyos-v3/linux-cachyos-eac-7.2.0-1-x86_64.pkg.tar.zst") for url in asked)
+          and any("/x86_64/cachyos/cachyos-eac-signing-key-" in url for url in asked)
+          and any("/x86_64/cachyos/systemd-boot-cachyos-signed-" in url for url in asked), f"exit {code}\n{asked}\n{out}")
+
+    box.publish("7.3.0-1", v3="7.3.0-1")
+    code, out = box.run("fetch-cachyos-eac", uid=1000)
+    asked = [url for url in box.fetched() if "linux-cachyos-eac-7.3.0-1" in url]
+    check("repositories: the same build in both is taken from the first one",
+          code == 0 and asked == ["http://mirror.invalid/repo/x86_64/cachyos/linux-cachyos-eac-7.3.0-1-x86_64.pkg.tar.zst"],
+          f"exit {code}\n{asked}")
+    box.publish("7.3.0-1", v3="7.9.0-1", v3_arch="x86_64_v3")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: a build for newer processors only is left out, and said to be",
+          code == 0 and "offers:   7.3.0-1-cachyos-eac" in out and "built for x86_64_v3 only" in out, f"exit {code}\n{out}")
+    box.publish("7.3.0-1", v3="7.1.0-1")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: an older build in the other repository does not win",
+          code == 0 and "offers:   7.3.0-1-cachyos-eac" in out, f"exit {code}\n{out}")
+    box.publish("7.3.9-1", v3="7.3.10-1")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: versions are compared as numbers (7.3.10 is newer than 7.3.9)",
+          code == 0 and "offers:   7.3.10-1-cachyos-eac" in out, f"exit {code}\n{out}")
+
+    box.publish("7.3.0-1", v3="7.4.0-1")
+    write(box.mirror + "/cachyos-v3.db", "    <html><body>404 Not Found</body></html>\n")     # how the real mirror answers
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: an index that is really a web page is left out, and the other one still answers",
+          code == 0 and "could not be read" in out and "offers:   7.3.0-1-cachyos-eac" in out, f"exit {code}\n{out}")
+    check("repositories: it then says that a newer kernel may exist", "Not every repository could be read" in out, out)
+    box.publish("7.3.0-1", v3="7.4.0-1")
+    write(box.mirror + "/cachyos.db", "<html></html>\n")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: without the repository that has the key and the boot manager it stops",
+          code != 0 and "was not found" in out, f"exit {code}\n{out}")
+    box.flag("offline", "")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000)
+    check("repositories: with no index at all it says that it could not download one",
+          code != 0 and "Could not download the package index" in out, f"exit {code}\n{out}")
+    box.flag("offline")
+
+    write(box.root + "/var/db/pkg/x11-drivers/nvidia-drivers-550.1/PF", "nvidia-drivers-550.1")
+    before = box.staged()
+    box.publish("7.3.0-1", nvidia="550.1", v3="7.4.0-1")
+    code, out = box.run("fetch-cachyos-eac", uid=1000)
+    check("repositories: a newer kernel whose NVIDIA modules are not listed yet is not taken by halves",
+          code != 0 and "mid-update" in out and box.staged() == before, f"exit {code}\n{out}")
+    newer = box.publish("7.3.0-1", nvidia="550.1", v3="7.4.0-1", v3_nvidia="550.1")
+    box.calls()
+    code, out = box.run("fetch-cachyos-eac", uid=1000)
+    asked = box.fetched()
+    check("repositories: kernel and NVIDIA modules then come from the same newer build",
+          code == 0 and box.staged() == newer
+          and any(url.endswith("/x86_64_v3/cachyos-v3/linux-cachyos-eac-nvidia-open-7.4.0-1-x86_64.pkg.tar.zst") for url in asked),
+          f"exit {code}\n{asked}\n{out}")
+    box.publish("7.3.0-1", nvidia="550.1", v3="7.5.0-1", v3_nvidia="560.2")
+    code, out = box.run("fetch-cachyos-eac", uid=1000)
+    check("repositories: a newer build for another NVIDIA driver stops before anything is replaced",
+          code == 3 and "NOT usable yet" in out and box.staged() == newer, f"exit {code}\n{out}")
+
+    box.calls()
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000, EAC_MIRROR="http://mirror.invalid/repo/x86_64/cachyos/")
+    check("repositories: EAC_MIRROR in its earlier form, naming the generic repository, still works",
+          code == 0 and "http://mirror.invalid/repo/x86_64/cachyos/cachyos.db" in box.fetched(), f"exit {code}\n{out}")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000, EAC_REPOS="x86_64/cachyos")
+    check("repositories: EAC_REPOS limits which ones are read",
+          code == 0 and "offers:   7.3.0-1-cachyos-eac" in out and not any("cachyos-v3" in url for url in box.fetched()),
+          f"exit {code}\n{out}")
+    code, out = box.run("fetch-cachyos-eac", "--list", uid=1000, EAC_REPOS="x86_64/cachyos ../../etc")
+    check("repositories: a repository name that is not one is refused", code != 0 and "Unexpected repository name" in out,
+          f"exit {code}\n{out}")
 
 
 def test_install(work):
@@ -536,7 +636,7 @@ def main():
     if os.geteuid() == 0:
         sys.exit("Run the self-test as a normal user, not as root.")
     with tempfile.TemporaryDirectory(prefix="eac-boot-selftest-") as work:
-        for test in (test_download, test_install, test_partitions, test_check):
+        for test in (test_download, test_repositories, test_install, test_partitions, test_check):
             test(work)
         os.chmod(work, 0o755)
     test_syntax()
